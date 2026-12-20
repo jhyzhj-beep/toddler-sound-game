@@ -28,20 +28,42 @@ describe('siliconflowHandlers', () => {
     expect(resSet).toMatchObject({ ok: true, serverKeyConfigured: true, cfAiAvailable: true });
   });
 
-  it('handleGenerateItems uses Cloudflare Workers AI in free mode with no SiliconFlow key', async () => {
+  it('handleGenerateItems serves 12 accurate curated preset items instantly with zero network calls', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const req = new Request('http://localhost/api/generate-items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ themeName: '海洋动物', count: 12, aiProvider: 'free' }),
+    });
+
+    const res = await handleGenerateItems(req, { SILICONFLOW_API_KEY: 'pk-zero-balance' });
+    expect(res.status).toBe(200);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const data = (await res.json()) as {
+      themeEnTitle: string;
+      items: Array<{ zhName: string; enImagePrompt: string }>;
+    };
+    expect(data.themeEnTitle).toBe('Ocean Animals');
+    expect(data.items).toHaveLength(12);
+    expect(data.items[0].enImagePrompt).toContain('cute children picture book');
+  });
+
+  it('handleGenerateItems uses Cloudflare Workers AI for custom themes in free mode', async () => {
     const mockAiRun = vi.fn().mockResolvedValue({
       response: JSON.stringify({
-        themeEnTitle: 'Dinosaur World',
+        themeEnTitle: 'Space Ships',
         items: [
           {
-            zhName: '三角龙',
-            enName: 'Triceratops',
-            zhPrompt: '哪一个是三角龙呀？',
-            enPrompt: 'Where is the triceratops?',
-            zhPraise: '太棒啦！这就是三角龙！',
-            enPraise: 'Yay! That is the triceratops!',
-            zhImageDesc: '三个圆角和宽大颈盾，浅蓝色身体',
-            enImageDesc: 'a cute light-blue baby triceratops with three horns and a wide neck frill',
+            zhName: '太空舱',
+            enName: 'Capsule',
+            zhPrompt: '哪一个是太空舱呀？',
+            enPrompt: 'Where is the capsule?',
+            zhPraise: '太棒啦！这就是太空舱！',
+            enPraise: 'Yay! That is the capsule!',
+            zhImageDesc: '圆润白色太空舱和圆形舷窗',
+            enImageDesc: 'a cute white round space capsule with a circular window',
           },
         ],
       }),
@@ -50,7 +72,7 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-items', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ themeName: '恐龙世界', count: 2, aiProvider: 'free' }),
+      body: JSON.stringify({ themeName: '太空飞船', count: 2, aiProvider: 'free' }),
     });
 
     const res = await handleGenerateItems(req, { AI: { run: mockAiRun } });
@@ -59,9 +81,53 @@ describe('siliconflowHandlers', () => {
     const data = (await res.json()) as {
       items: Array<{ zhName: string; imagePrompt: string; enImagePrompt: string }>;
     };
-    expect(data.items[0].zhName).toBe('三角龙');
-    expect(data.items[0].imagePrompt).toContain('三角龙');
-    expect(data.items[0].enImagePrompt).toContain('triceratops');
+    expect(data.items[0].zhName).toBe('太空舱');
+    expect(data.items[0].imagePrompt).toContain('太空舱');
+    expect(data.items[0].enImagePrompt).toContain('capsule');
+  });
+
+  it('handleGenerateItems in free mode calls Pollinations openai-fast without response_format and never calls SiliconFlow', async () => {
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | undefined;
+    const mockFetch = vi.fn().mockImplementation(async (url, init: RequestInit) => {
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ error: 'rate limit' }), { status: 429 });
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const req = new Request('http://localhost/api/generate-items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ themeName: '神秘星球', count: 2, aiProvider: 'free' }),
+    });
+
+    const res = await handleGenerateItems(req, { SILICONFLOW_API_KEY: 'pk-zero-balance' });
+    expect(res.status).toBe(502);
+    expect(capturedUrl).toBe('https://text.pollinations.ai/openai');
+    expect(capturedBody?.model).toBe('openai-fast');
+    expect(capturedBody?.response_format).toBeUndefined();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const data = (await res.json()) as { error: string };
+    expect(data.error).not.toContain('硅基流动');
+  });
+
+  it('handleGenerateImage in free mode never falls back to SiliconFlow', async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response('busy', { status: 503 }));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const req = new Request('http://localhost/api/generate-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enPrompt: 'a cute whale', aiProvider: 'free' }),
+    });
+    const res = await handleGenerateImage(req, { SILICONFLOW_API_KEY: 'pk-zero-balance' });
+    expect(res.status).toBe(502);
+    for (const call of mockFetch.mock.calls) {
+      expect(String(call[0])).not.toContain('siliconflow');
+    }
+    const data = (await res.json()) as { error: string };
+    expect(data.error).not.toContain('硅基流动');
   });
 
   it('handleGenerateImage uses Cloudflare FLUX in free mode and falls back to Pollinations', async () => {

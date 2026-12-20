@@ -1,3 +1,5 @@
+import { getCuratedThemePool } from './builtinThemePools';
+
 export interface CloudflareAiBinding {
   run: (model: string, inputs: Record<string, unknown>) => Promise<unknown>;
 }
@@ -343,14 +345,43 @@ export async function handleGenerateItems(
     return Boolean(content.trim());
   };
 
+  let parsed: { themeEnTitle?: string; items?: RawGeneratedItem[] } | null = null;
+
   if (aiProvider === 'siliconflow') {
     const ok = await callSiliconFlowLlm();
     if (!ok) {
       return jsonResponse({ error: lastErr || '硅基流动出题失败，请稍后重试。' }, lastStatus);
     }
+    try {
+      parsed = JSON.parse(extractJsonObject(content)) as NonNullable<typeof parsed>;
+    } catch {
+      return jsonResponse({ error: '大模型返回的题目格式解析失败，请再试一次。' }, 502);
+    }
   } else {
+    // 0. Fast-path curated preschool bank for all preset themes (instant, 0-cost, 100% accurate!)
+    const curated = getCuratedThemePool(themeName);
+    if (curated) {
+      const existingLower = new Set(existingNames.map((n) => n.toLowerCase()));
+      const existingRoots = new Set(existingNames.map(normalizeRootZhName).filter(Boolean));
+      const available = curated.items.filter((item) => {
+        const keyZh = item.zhName.toLowerCase();
+        const keyEn = item.enName.toLowerCase();
+        const rootZh = normalizeRootZhName(item.zhName);
+        if (existingLower.has(keyZh) || existingLower.has(keyEn)) return false;
+        if (rootZh && existingRoots.has(rootZh)) return false;
+        return true;
+      });
+      if (available.length > 0) {
+        const shuffled = [...available].sort(() => Math.random() - 0.5);
+        parsed = {
+          themeEnTitle: curated.themeEnTitle,
+          items: shuffled.slice(0, count),
+        };
+      }
+    }
+
     // 1. Try Cloudflare Workers AI (10,000 free Neurons/day, zero API key)
-    if (env.AI) {
+    if (!parsed && env.AI) {
       try {
         const cfResult = await env.AI.run(CF_LLM_MODEL, {
           messages,
@@ -358,22 +389,23 @@ export async function handleGenerateItems(
           max_tokens: 3200,
         });
         content = extractTextFromCfLlmResult(cfResult);
+        if (content.trim()) {
+          parsed = JSON.parse(extractJsonObject(content)) as NonNullable<typeof parsed>;
+        }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : 'Cloudflare Workers AI 调用失败';
       }
     }
 
-    // 2. Fallback to Pollinations free keyless text API
-    if (!content.trim()) {
+    // 2. Fallback to Pollinations free keyless text API (model: openai-fast, NO response_format!)
+    if (!parsed) {
       try {
         const pollRes = await fetch('https://text.pollinations.ai/openai', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: 'openai',
+            model: 'openai-fast',
             messages,
-            temperature: 0.4,
-            response_format: { type: 'json_object' },
           }),
         });
         if (pollRes.ok) {
@@ -381,30 +413,29 @@ export async function handleGenerateItems(
             choices?: Array<{ message?: { content?: string } }>;
           };
           content = pollData.choices?.[0]?.message?.content || '';
+          if (content.trim()) {
+            parsed = JSON.parse(extractJsonObject(content)) as NonNullable<typeof parsed>;
+          }
+        } else if (pollRes.status === 402 || pollRes.status === 429) {
+          lastErr =
+            '免费出题通道正在冷却（约需等待 30-45 秒），请稍后再试；预设热门主题（恐龙/海洋动物/蔬菜/工程车/乐器/日常用品）可直接秒生成。';
         }
       } catch {
-        // Continue to optional SiliconFlow fallback
+        // Keep lastErr
       }
     }
 
-    // 3. Optional fallback to SiliconFlow if user configured a key
-    if (!content.trim() && apiKey) {
-      await callSiliconFlowLlm();
-    }
-
-    if (!content.trim()) {
+    // IMPORTANT: Never fall back to SiliconFlow in free mode to avoid 0-balance errors!
+    if (!parsed) {
       return jsonResponse(
-        { error: lastErr || '免费出题通道暂时繁忙，请稍后再试一次。' },
+        {
+          error:
+            lastErr ||
+            '免费出题通道暂时繁忙，请稍后再试；预设热门主题（恐龙/海洋动物/蔬菜/工程车/乐器/日常用品）可直接秒生成。',
+        },
         502,
       );
     }
-  }
-
-  let parsed: { themeEnTitle?: string; items?: RawGeneratedItem[] };
-  try {
-    parsed = JSON.parse(extractJsonObject(content)) as typeof parsed;
-  } catch {
-    return jsonResponse({ error: '大模型返回的题目格式解析失败，请再试一次。' }, 502);
   }
 
   const existingSet = new Set(existingNames.map((n) => n.toLowerCase()));
@@ -597,37 +628,34 @@ export async function handleGenerateImage(
     }
   }
 
-  // 2. Pollinations.ai free keyless FLUX fallback (also works in local npm run dev!)
-  try {
-    const seed = Math.floor(Math.random() * 1_000_000);
-    const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
-      fluxPrompt,
-    )}?model=flux&width=768&height=768&seed=${seed}&nologo=true`;
-    const pollRes = await fetch(pollUrl);
-    const ct = pollRes.headers.get('Content-Type') || '';
-    if (pollRes.ok && ct.startsWith('image/')) {
-      const imgBytes = await pollRes.arrayBuffer();
-      if (imgBytes.byteLength > 0) {
-        return new Response(imgBytes, {
-          status: 200,
-          headers: {
-            'Content-Type': ct,
-            'Cache-Control': 'no-store',
-            'X-Image-Provider': 'pollinations-flux',
-          },
-        });
+  // 2. Pollinations.ai free keyless FLUX fallback (works in local npm run dev too!)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const seed = Math.floor(Math.random() * 1_000_000);
+      const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+        fluxPrompt,
+      )}?model=flux&width=512&height=512&seed=${seed}&nologo=true`;
+      const pollRes = await fetch(pollUrl);
+      const ct = pollRes.headers.get('Content-Type') || '';
+      if (pollRes.ok && ct.startsWith('image/')) {
+        const imgBytes = await pollRes.arrayBuffer();
+        if (imgBytes.byteLength > 0) {
+          return new Response(imgBytes, {
+            status: 200,
+            headers: {
+              'Content-Type': ct,
+              'Cache-Control': 'no-store',
+              'X-Image-Provider': 'pollinations-flux',
+            },
+          });
+        }
       }
+    } catch {
+      // Retry once briefly
     }
-  } catch {
-    // Fall through to optional SiliconFlow fallback
   }
 
-  // 3. Optional SiliconFlow fallback if configured
-  if (apiKey) {
-    const sfRes = await callSiliconFlowImage();
-    if (sfRes.ok) return sfRes;
-  }
-
+  // IMPORTANT: Never fall back to SiliconFlow in free mode to avoid 0-balance errors!
   return jsonResponse(
     {
       error: '免费生图通道暂时繁忙或今日额度已达上限，请稍后再试，或使用下方「相册手动添加卡片」。',
