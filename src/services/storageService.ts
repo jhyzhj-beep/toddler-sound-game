@@ -502,6 +502,9 @@ export function loadSettings(): GameSettings {
         typeof parsed.imageModel === 'string' && parsed.imageModel.trim()
           ? parsed.imageModel.trim()
           : DEFAULT_IMAGE_MODEL,
+      hiddenThemeIds: Array.isArray(parsed.hiddenThemeIds)
+        ? parsed.hiddenThemeIds.filter((id): id is string => typeof id === 'string')
+        : [],
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

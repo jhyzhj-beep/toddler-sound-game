@@ -49,10 +49,21 @@ export function App() {
     setThemes(loaded.themes);
     setItems(loaded.items);
     setCustomThemes(loaded.customThemes);
-    setSelectedTheme((curr) =>
-      loaded.themes.some((t) => t.id === curr) ? curr : 'animals',
-    );
   }, []);
+
+  // Ensure selectedTheme always points to a visible theme
+  const hiddenSet = new Set(settings.hiddenThemeIds ?? []);
+  const candidateVisible = themes.filter(
+    (t) => t.id === 'all' || !hiddenSet.has(t.id),
+  );
+  const visibleThemes =
+    candidateVisible.some((t) => t.id !== 'all') ? candidateVisible : themes;
+
+  useEffect(() => {
+    if (!visibleThemes.some((t) => t.id === selectedTheme) && visibleThemes[0]) {
+      setSelectedTheme(visibleThemes[0].id);
+    }
+  }, [visibleThemes, selectedTheme]);
 
   const reloadPhotos = useCallback(async () => {
     const loaded = await loadAllEggPhotos();
@@ -108,7 +119,7 @@ export function App() {
     <div className="h-full w-full overflow-hidden bg-[#FFF9EC]">
       {screen === 'home' ? (
         <HomeScreen
-          themes={themes}
+          themes={visibleThemes}
           items={items}
           selectedTheme={selectedTheme}
           settings={settings}

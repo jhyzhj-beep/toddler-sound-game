@@ -133,9 +133,39 @@ describe('siliconflowHandlers', () => {
       new Request('http://localhost/api/catalog/theme?id=custom-sea', { method: 'DELETE' }),
       env,
     );
-    const after = (await (await handleCatalogGet(env)).json()) as { themes: unknown[]; items: unknown[] };
+    const after = (await (await handleCatalogGet(env)).json()) as {
+      themes: unknown[];
+      items: unknown[];
+      deletedThemeIds: string[];
+      deletedItemIds: string[];
+    };
     expect(after.themes).toHaveLength(0);
     expect(after.items).toHaveLength(0);
+    expect(after.deletedThemeIds).toContain('custom-sea');
+    expect(after.deletedItemIds).toContain('ai-whale');
+
+    // Re-adding theme clears tombstone
+    await handleCatalogThemePost(
+      new Request('http://localhost/api/catalog/theme', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'custom-sea',
+          zhTitle: '海洋动物',
+          enTitle: 'Ocean Animals',
+          cardBg: 'bg-[#E6FAF5]',
+          cardBorder: 'border-[#7CD4BE]',
+          accent: 'text-[#0D9488]',
+          createdAt: 3,
+        }),
+      }),
+      env,
+    );
+    const readded = (await (await handleCatalogGet(env)).json()) as {
+      themes: Array<{ id: string }>;
+      deletedThemeIds: string[];
+    };
+    expect(readded.themes[0].id).toBe('custom-sea');
+    expect(readded.deletedThemeIds).not.toContain('custom-sea');
   });
 
   it('handleGenerateItems serves 12 accurate curated preset items instantly with zero network calls', async () => {

@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  CloudUpload,
   Download,
+  Eye,
+  EyeOff,
   ImagePlus,
   KeyRound,
   RefreshCw,
@@ -27,6 +30,7 @@ import {
   exportCatalogPack,
   generateThemePack,
   importCatalogPack,
+  pushAllLocalCatalogToCloud,
   regenerateCardImage,
   testApiConnection,
   type ApiHealthStatus,
@@ -96,6 +100,14 @@ export function AiStudioTab({
   const manualFileRef = useRef<HTMLInputElement | null>(null);
   const importPackRef = useRef<HTMLInputElement | null>(null);
   const [packBusy, setPackBusy] = useState(false);
+  const [confirmDeleteThemeId, setConfirmDeleteThemeId] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -214,6 +226,15 @@ export function AiStudioTab({
   };
 
   const handleDeleteTheme = async (ct: StoredCustomTheme) => {
+    if (confirmDeleteThemeId !== ct.id) {
+      setConfirmDeleteThemeId(ct.id);
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = window.setTimeout(() => {
+        setConfirmDeleteThemeId((curr) => (curr === ct.id ? null : curr));
+      }, 4000);
+      return;
+    }
+    setConfirmDeleteThemeId(null);
     await deleteCustomItemsByTheme(ct.id);
     await deleteCustomTheme(ct.id);
     void deleteThemeFromCloud(ct.id);
@@ -221,7 +242,58 @@ export function AiStudioTab({
       setTargetThemeId('new');
     }
     await onCatalogChanged();
-    onFlashStatus(`已删除主题「${ct.zhTitle}」`);
+    onFlashStatus(`已删除主题「${ct.zhTitle}」及其全部卡片`);
+  };
+
+  const handleToggleBuiltInThemeVisibility = (themeId: string) => {
+    const currentHidden = settings.hiddenThemeIds ?? [];
+    const isHidden = currentHidden.includes(themeId);
+    if (!isHidden) {
+      const visibleCount = expandableThemes.filter((t) => !currentHidden.includes(t.id)).length;
+      if (visibleCount <= 1) {
+        setErrorMsg('首页至少需要保留 1 个可见主题。');
+        return;
+      }
+      onChangeSettings({
+        ...settings,
+        hiddenThemeIds: [...currentHidden, themeId],
+      });
+      onFlashStatus('已从首页隐藏该主题（可随时恢复显示）');
+    } else {
+      onChangeSettings({
+        ...settings,
+        hiddenThemeIds: currentHidden.filter((id) => id !== themeId),
+      });
+      onFlashStatus('已在首页恢复显示该主题');
+    }
+  };
+
+  const handleClearBuiltInExpansions = async (theme: ThemeMeta) => {
+    const addedItems = items.filter((i) => i.theme === theme.id && i.isCustom);
+    if (addedItems.length === 0) return;
+    await deleteCustomItemsByTheme(theme.id);
+    for (const item of addedItems) {
+      void deleteItemFromCloud(item.id);
+    }
+    await onCatalogChanged();
+    onFlashStatus(`已清空「${theme.zhTitle}」的 ${addedItems.length} 张 AI 扩充卡片`);
+  };
+
+  const handlePushAllToCloud = async () => {
+    setPackBusy(true);
+    setErrorMsg('');
+    try {
+      const { themesSynced, itemsSynced } = await pushAllLocalCatalogToCloud();
+      if (themesSynced === 0 && itemsSynced === 0) {
+        setErrorMsg('本机还没有可同步的自定义主题或卡片。');
+        return;
+      }
+      onFlashStatus(`已同步 ${themesSynced} 个主题、${itemsSynced} 张卡片到云端！`);
+    } catch {
+      setErrorMsg('同步到云端失败，请检查网络后重试。');
+    } finally {
+      setPackBusy(false);
+    }
   };
 
   const handleExportPack = async () => {
@@ -728,7 +800,18 @@ export function AiStudioTab({
           onChange={(e) => void handleImportPack(e)}
           className="hidden"
         />
-        <div className="mt-2.5 grid grid-cols-2 gap-2">
+        {health?.cloudSyncAvailable && (
+          <button
+            type="button"
+            disabled={packBusy}
+            onClick={() => void handlePushAllToCloud()}
+            className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#10B981] py-2 text-[11px] font-black text-white shadow-sm active:scale-[0.98] disabled:opacity-50"
+          >
+            <CloudUpload className="h-4 w-4" />
+            <span>{packBusy ? '正在同步到云端…' : '将本机已有图库同步到云端'}</span>
+          </button>
+        )}
+        <div className="mt-2 grid grid-cols-2 gap-2">
           <button
             type="button"
             disabled={packBusy}
@@ -750,32 +833,122 @@ export function AiStudioTab({
         </div>
       </div>
 
-      {/* Manage Custom Themes */}
-      {customThemes.length > 0 && (
-        <div className="rounded-3xl border-2 border-[#EDE0CE] bg-[#FFFCF5] p-3.5">
-          <div className="mb-2 text-xs font-black text-[#8E715B]">
-            已创建的 AI 主题（{customThemes.length}）
+      {/* Theme Management & Deletion Config */}
+      <div className="rounded-3xl border-2 border-[#EDE0CE] bg-[#FFFCF5] p-3.5 shadow-sm">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="text-xs font-black text-[#5C4332]">
+            主题管理与删除配置
           </div>
-          <div className="flex flex-wrap gap-2">
-            {customThemes.map((ct) => (
-              <div
-                key={ct.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5D3BD] bg-white px-3 py-1 text-xs font-bold text-[#5C4332]"
-              >
-                <span>{ct.zhTitle}</span>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteTheme(ct)}
-                  aria-label={`删除主题${ct.zhTitle}`}
-                  className="text-[#DC2626]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+          <span className="text-[10px] font-semibold text-[#9C826E]">
+            自定义主题可删除 · 内置主题可隐藏
+          </span>
         </div>
-      )}
+
+        {/* Custom AI Themes */}
+        {customThemes.length > 0 && (
+          <div className="mb-3 space-y-2">
+            <div className="text-[10px] font-bold text-[#8E715B]">
+              自定义主题（{customThemes.length} 个）
+            </div>
+            {customThemes.map((ct) => {
+              const cardCount = items.filter((i) => i.theme === ct.id).length;
+              const confirming = confirmDeleteThemeId === ct.id;
+              return (
+                <div
+                  key={ct.id}
+                  className="flex items-center justify-between gap-2 rounded-2xl border border-[#E5D3BD] bg-white px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-black text-[#5C4332]">
+                      {ct.zhTitle}
+                    </div>
+                    <div className="text-[10px] font-medium text-[#9C826E]">
+                      {cardCount} 张卡片{health?.cloudSyncAvailable ? ' · 删除后同步移除手机端' : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteTheme(ct)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-black transition-all active:scale-95 ${
+                      confirming
+                        ? 'bg-[#DC2626] text-white shadow'
+                        : 'bg-[#FEE2E2] text-[#DC2626]'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{confirming ? '确认删除？' : '删除主题'}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Built-in Themes Show/Hide & Clear Expansions */}
+        <div className="space-y-2">
+          <div className="text-[10px] font-bold text-[#8E715B]">
+            内置主题显示开关
+          </div>
+          {expandableThemes
+            .filter((t) => !t.isCustom)
+            .map((theme) => {
+              const isHidden = (settings.hiddenThemeIds ?? []).includes(theme.id);
+              const extraCount = items.filter((i) => i.theme === theme.id && i.isCustom).length;
+              const totalCount = items.filter((i) => i.theme === theme.id).length;
+              return (
+                <div
+                  key={theme.id}
+                  className="flex items-center justify-between gap-2 rounded-2xl border border-[#EDE0CE] bg-white px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div
+                      className={`truncate text-xs font-black ${
+                        isHidden ? 'text-[#A89684] line-through' : 'text-[#5C4332]'
+                      }`}
+                    >
+                      {theme.zhTitle}
+                    </div>
+                    <div className="text-[10px] font-medium text-[#9C826E]">
+                      共 {totalCount} 张{extraCount > 0 ? `（含扩充 ${extraCount} 张）` : ''}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {extraCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleClearBuiltInExpansions(theme)}
+                        className="rounded-xl bg-[#FEF3C7] px-2 py-1 text-[10px] font-bold text-[#B45309]"
+                      >
+                        清空扩充
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBuiltInThemeVisibility(theme.id)}
+                      className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-black ${
+                        isHidden
+                          ? 'bg-[#E5E7EB] text-[#4B5563]'
+                          : 'bg-[#DCFCE7] text-[#15803D]'
+                      }`}
+                    >
+                      {isHidden ? (
+                        <>
+                          <EyeOff className="h-3.5 w-3.5" />
+                          <span>已隐藏</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>显示中</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      </div>
 
       {/* Manage Custom Cards */}
       {customItems.length > 0 && (

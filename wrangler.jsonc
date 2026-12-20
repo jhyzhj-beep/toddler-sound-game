@@ -8,5 +8,10 @@
   },
   "ai": {
     "binding": "AI"
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "CATALOG_KV"
+    }
+  ]
 }

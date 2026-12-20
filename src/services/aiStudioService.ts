@@ -447,6 +447,23 @@ interface ExportedPack {
   items: Array<Omit<StoredCustomItem, 'imageBlob'> & { imageDataUri: string }>;
 }
 
+export async function pushAllLocalCatalogToCloud(): Promise<{
+  themesSynced: number;
+  itemsSynced: number;
+}> {
+  const [themes, items] = await Promise.all([
+    getAllCustomThemes(),
+    getAllCustomItems(),
+  ]);
+  for (const theme of themes) {
+    await syncThemeToCloud(theme);
+  }
+  for (const item of items) {
+    await syncItemToCloud(item);
+  }
+  return { themesSynced: themes.length, itemsSynced: items.length };
+}
+
 export async function exportCatalogPack(): Promise<{
   blob: Blob;
   themeCount: number;

@@ -49,6 +49,7 @@ export interface GameSettings {
   aiProvider: AiProviderMode;
   llmModel: string;
   imageModel: string;
+  hiddenThemeIds: string[];
 }
 
 export interface EasterEggPhoto {
@@ -72,6 +73,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   aiProvider: 'free',
   llmModel: DEFAULT_LLM_MODEL,
   imageModel: DEFAULT_IMAGE_MODEL,
+  hiddenThemeIds: [],
 };
 
 export const PRAISE_RECORDING_KEY = '__praise__';

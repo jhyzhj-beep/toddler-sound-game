@@ -5,6 +5,8 @@ import {
   type ThemeMeta,
 } from '../data/items';
 import {
+  deleteCustomItem,
+  deleteCustomTheme,
   getAllCustomItems,
   getAllCustomThemes,
   putCustomItem,
@@ -103,6 +105,8 @@ interface CloudCatalogResponse {
   enabled?: boolean;
   themes?: StoredCustomTheme[];
   items?: Array<Omit<StoredCustomItem, 'imageBlob'> & { imageUrl: string }>;
+  deletedThemeIds?: string[];
+  deletedItemIds?: string[];
 }
 
 export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
@@ -112,22 +116,55 @@ export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
     const data = (await res.json()) as CloudCatalogResponse;
     if (!data.enabled) return false;
 
+    const deletedThemeSet = new Set(data.deletedThemeIds ?? []);
+    const deletedItemSet = new Set(data.deletedItemIds ?? []);
+
     const [localThemes, localItems] = await Promise.all([
       getAllCustomThemes(),
       getAllCustomItems(),
     ]);
-    const localThemeIds = new Set(localThemes.map((t) => t.id));
-    const localItemIds = new Set(localItems.map((i) => i.id));
     let changed = false;
 
+    // 1. Propagate cloud deletions to local IndexedDB
+    for (const lt of localThemes) {
+      if (deletedThemeSet.has(lt.id)) {
+        await deleteCustomTheme(lt.id);
+        changed = true;
+      }
+    }
+    for (const li of localItems) {
+      if (deletedItemSet.has(li.id) || deletedThemeSet.has(li.theme)) {
+        await deleteCustomItem(li.id);
+        changed = true;
+      }
+    }
+
+    const remainingThemeIds = new Set(
+      localThemes.filter((t) => !deletedThemeSet.has(t.id)).map((t) => t.id),
+    );
+    const remainingItemIds = new Set(
+      localItems
+        .filter((i) => !deletedItemSet.has(i.id) && !deletedThemeSet.has(i.theme))
+        .map((i) => i.id),
+    );
+
+    // 2. Download missing cloud themes/items into local IndexedDB
     for (const theme of data.themes ?? []) {
-      if (!theme?.id || localThemeIds.has(theme.id)) continue;
+      if (!theme?.id || deletedThemeSet.has(theme.id) || remainingThemeIds.has(theme.id)) continue;
       await putCustomTheme(theme);
       changed = true;
     }
 
     for (const item of data.items ?? []) {
-      if (!item?.id || !item?.imageUrl || localItemIds.has(item.id)) continue;
+      if (
+        !item?.id ||
+        !item?.imageUrl ||
+        deletedItemSet.has(item.id) ||
+        deletedThemeSet.has(item.theme) ||
+        remainingItemIds.has(item.id)
+      ) {
+        continue;
+      }
       try {
         const imgRes = await fetch(item.imageUrl);
         if (!imgRes.ok) continue;

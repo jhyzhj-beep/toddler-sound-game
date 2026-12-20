@@ -838,7 +838,23 @@ export async function handleVoiceSpeak(
 
 const KV_THEMES_KEY = 'catalog:themes';
 const KV_ITEMS_KEY = 'catalog:items';
+const KV_DELETED_THEMES_KEY = 'catalog:deletedThemes';
+const KV_DELETED_ITEMS_KEY = 'catalog:deletedItems';
 const KV_IMG_PREFIX = 'img:';
+const MAX_TOMBSTONES = 200;
+
+async function addTombstones(kv: CloudflareKvBinding, key: string, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const existing = await readKvArray<string>(kv, key);
+  const merged = [...existing.filter((x) => !ids.includes(x)), ...ids];
+  await kv.put(key, JSON.stringify(merged.slice(-MAX_TOMBSTONES)));
+}
+
+async function removeTombstone(kv: CloudflareKvBinding, key: string, id: string): Promise<void> {
+  const existing = await readKvArray<string>(kv, key);
+  if (!existing.includes(id)) return;
+  await kv.put(key, JSON.stringify(existing.filter((x) => x !== id)));
+}
 
 interface CloudThemeMeta {
   id: string;
@@ -877,11 +893,19 @@ async function readKvArray<T>(kv: CloudflareKvBinding, key: string): Promise<T[]
 
 export async function handleCatalogGet(env: SiliconFlowEnv): Promise<Response> {
   if (!env.CATALOG_KV) {
-    return jsonResponse({ enabled: false, themes: [], items: [] });
+    return jsonResponse({
+      enabled: false,
+      themes: [],
+      items: [],
+      deletedThemeIds: [],
+      deletedItemIds: [],
+    });
   }
-  const [themes, items] = await Promise.all([
+  const [themes, items, deletedThemeIds, deletedItemIds] = await Promise.all([
     readKvArray<CloudThemeMeta>(env.CATALOG_KV, KV_THEMES_KEY),
     readKvArray<CloudItemMeta>(env.CATALOG_KV, KV_ITEMS_KEY),
+    readKvArray<string>(env.CATALOG_KV, KV_DELETED_THEMES_KEY),
+    readKvArray<string>(env.CATALOG_KV, KV_DELETED_ITEMS_KEY),
   ]);
   return jsonResponse({
     enabled: true,
@@ -890,6 +914,8 @@ export async function handleCatalogGet(env: SiliconFlowEnv): Promise<Response> {
       ...item,
       imageUrl: `./api/catalog/image?id=${encodeURIComponent(item.id)}`,
     })),
+    deletedThemeIds,
+    deletedItemIds,
   });
 }
 
@@ -946,7 +972,10 @@ export async function handleCatalogThemePost(
   };
   if (idx >= 0) themes[idx] = record;
   else themes.push(record);
-  await env.CATALOG_KV.put(KV_THEMES_KEY, JSON.stringify(themes));
+  await Promise.all([
+    env.CATALOG_KV.put(KV_THEMES_KEY, JSON.stringify(themes)),
+    removeTombstone(env.CATALOG_KV, KV_DELETED_THEMES_KEY, body.id),
+  ]);
   return jsonResponse({ ok: true });
 }
 
@@ -971,6 +1000,8 @@ export async function handleCatalogThemeDelete(
   await Promise.all([
     env.CATALOG_KV.put(KV_THEMES_KEY, JSON.stringify(nextThemes)),
     env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(nextItems)),
+    addTombstones(env.CATALOG_KV, KV_DELETED_THEMES_KEY, [id]),
+    addTombstones(env.CATALOG_KV, KV_DELETED_ITEMS_KEY, removedItems.map((i) => i.id)),
     ...removedItems.map((i) => env.CATALOG_KV!.delete(`${KV_IMG_PREFIX}${i.id}`)),
   ]);
   return jsonResponse({ ok: true });
@@ -1013,7 +1044,10 @@ export async function handleCatalogItemPost(
   if (idx >= 0) items[idx] = meta;
   else items.push(meta);
 
-  const ops: Promise<void>[] = [env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(items))];
+  const ops: Promise<void>[] = [
+    env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(items)),
+    removeTombstone(env.CATALOG_KV, KV_DELETED_ITEMS_KEY, body.id),
+  ];
   if (body.imageBase64) {
     const cleanB64 = body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
     ops.push(env.CATALOG_KV.put(`${KV_IMG_PREFIX}${body.id}`, cleanB64));
@@ -1036,6 +1070,7 @@ export async function handleCatalogItemDelete(
   const nextItems = items.filter((i) => i.id !== id);
   await Promise.all([
     env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(nextItems)),
+    addTombstones(env.CATALOG_KV, KV_DELETED_ITEMS_KEY, [id]),
     env.CATALOG_KV.delete(`${KV_IMG_PREFIX}${id}`),
   ]);
   return jsonResponse({ ok: true });
