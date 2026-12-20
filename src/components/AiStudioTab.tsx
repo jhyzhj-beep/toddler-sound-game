@@ -1,0 +1,574 @@
+import { useEffect, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  KeyRound,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Volume2,
+  Wand2,
+} from 'lucide-react';
+import {
+  DEFAULT_IMAGE_MODEL,
+  DEFAULT_LLM_MODEL,
+  type GameItem,
+  type GameSettings,
+  type ThemeMeta,
+} from '../data/items';
+import {
+  checkApiHealth,
+  generateThemePack,
+  regenerateCardImage,
+  testApiConnection,
+  type ApiHealthStatus,
+  type ConnectionTestResult,
+} from '../services/aiStudioService';
+import {
+  deleteCustomItem,
+  deleteCustomItemsByTheme,
+  deleteCustomTheme,
+  type StoredCustomTheme,
+} from '../services/storageService';
+import { speakPrompt } from '../services/speechService';
+
+interface AiStudioTabProps {
+  settings: GameSettings;
+  themes: ThemeMeta[];
+  items: GameItem[];
+  customThemes: StoredCustomTheme[];
+  onChangeSettings: (next: GameSettings) => void;
+  onCatalogChanged: () => Promise<void>;
+  onFlashStatus: (msg: string) => void;
+}
+
+const PRESET_NEW_THEMES = [
+  '恐龙世界',
+  '海洋动物',
+  '蔬菜宝宝',
+  '工程车',
+  '乐器家族',
+  '日常用品',
+];
+
+const COUNT_OPTIONS = [2, 4, 6, 8, 12];
+
+export function AiStudioTab({
+  settings,
+  themes,
+  items,
+  customThemes,
+  onChangeSettings,
+  onCatalogChanged,
+  onFlashStatus,
+}: AiStudioTabProps) {
+  const [health, setHealth] = useState<ApiHealthStatus | null>(null);
+  const [showKeyConfig, setShowKeyConfig] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
+
+  // Target mode: 'new' or existing theme id
+  const [targetThemeId, setTargetThemeId] = useState<string>('new');
+  const [customThemeName, setCustomThemeName] = useState<string>('恐龙世界');
+  const [count, setCount] = useState<number>(4);
+  const [synthesizeVoice, setSynthesizeVoice] = useState<boolean>(true);
+
+  const [generating, setGenerating] = useState(false);
+  const [progressMsg, setProgressMsg] = useState('');
+  const [progressPct, setProgressPct] = useState(0);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [busyCardId, setBusyCardId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setTestResult(null);
+    void checkApiHealth(settings).then((res) => {
+      if (!active) return;
+      setHealth(res);
+      if (
+        (!res.serverKeyConfigured && !settings.siliconFlowApiKey) ||
+        (res.serverKeyConfigured && Boolean(settings.siliconFlowApiKey))
+      ) {
+        setShowKeyConfig(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // Only re-check when key changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.siliconFlowApiKey]);
+
+  const expandableThemes = themes.filter((t) => t.id !== 'all');
+  const selectedThemeObj = expandableThemes.find((t) => t.id === targetThemeId);
+  const hasManualKey = Boolean(settings.siliconFlowApiKey?.trim());
+  const isOverridingServer = Boolean(health?.serverKeyConfigured && hasManualKey);
+  const hasApiKey = Boolean(health?.serverKeyConfigured || hasManualKey);
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const result = await testApiConnection(settings);
+      setTestResult(result);
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleClearManualKey = () => {
+    onChangeSettings({
+      ...settings,
+      siliconFlowApiKey: undefined,
+    });
+    setTestResult(null);
+    onFlashStatus('已清空浏览器手填 Key，改用服务端 .env.local');
+  };
+
+  const handleGenerate = async () => {
+    const themeName =
+      targetThemeId === 'new'
+        ? customThemeName.trim()
+        : selectedThemeObj?.zhTitle || '';
+
+    if (!themeName) {
+      setErrorMsg('请先输入一个想生成的主题名称，比如“恐龙世界”或“海洋动物”。');
+      return;
+    }
+
+    setErrorMsg('');
+    setGenerating(true);
+    setProgressPct(5);
+    setProgressMsg('正在连接 AI 服务…');
+
+    try {
+      const result = await generateThemePack({
+        targetThemeId,
+        themeName,
+        count,
+        existingItems: items,
+        settings,
+        synthesizeVoice: synthesizeVoice && Boolean(settings.clonedVoiceUri),
+        onProgress: (msg, step, total) => {
+          setProgressMsg(msg);
+          setProgressPct(total > 0 ? Math.min(100, Math.round((step / total) * 100)) : 50);
+        },
+      });
+      await onCatalogChanged();
+      setProgressPct(100);
+      onFlashStatus(`成功为「${themeName}」生成 ${result.addedCount} 张新卡片！`);
+      if (targetThemeId === 'new') {
+        setTargetThemeId(result.themeId);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '生成失败，请稍后重试。');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleRedrawCard = async (item: GameItem) => {
+    setBusyCardId(item.id);
+    setErrorMsg('');
+    try {
+      await regenerateCardImage(item.id, settings);
+      await onCatalogChanged();
+      onFlashStatus(`已重新绘制「${item.zhName}」`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '重绘失败，请重试。');
+    } finally {
+      setBusyCardId(null);
+    }
+  };
+
+  const handleDeleteCard = async (item: GameItem) => {
+    setBusyCardId(item.id);
+    try {
+      await deleteCustomItem(item.id);
+      await onCatalogChanged();
+      onFlashStatus(`已删除「${item.zhName}」`);
+    } finally {
+      setBusyCardId(null);
+    }
+  };
+
+  const handleDeleteTheme = async (ct: StoredCustomTheme) => {
+    await deleteCustomItemsByTheme(ct.id);
+    await deleteCustomTheme(ct.id);
+    if (targetThemeId === ct.id) {
+      setTargetThemeId('new');
+    }
+    await onCatalogChanged();
+    onFlashStatus(`已删除主题「${ct.zhTitle}」`);
+  };
+
+  const customItems = items.filter((item) => item.isCustom);
+
+  return (
+    <div className="mx-auto max-w-md space-y-4">
+      {/* API Status & Key Configuration */}
+      <div className="rounded-3xl border-2 border-[#F2DFC6] bg-white p-3.5 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setShowKeyConfig((v) => !v)}
+          className="flex w-full items-center justify-between gap-2 text-left"
+        >
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                isOverridingServer
+                  ? 'bg-[#F59E0B]'
+                  : hasApiKey
+                    ? 'bg-[#10B981]'
+                    : 'bg-[#F59E0B]'
+              }`}
+            />
+            <span className="text-xs font-black text-[#5C4332]">
+              {isOverridingServer
+                ? '正在使用浏览器手填 Key（已覆盖服务端 .env.local）'
+                : health?.serverKeyConfigured
+                  ? '已连接服务端 SiliconFlow 密钥'
+                  : hasManualKey
+                    ? '已使用本机填入的 API Key'
+                    : '未检测到 API Key（点击配置）'}
+            </span>
+          </div>
+          {showKeyConfig ? (
+            <ChevronUp className="h-4 w-4 text-[#8E715B]" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-[#8E715B]" />
+          )}
+        </button>
+
+        {showKeyConfig && (
+          <div className="mt-3 space-y-2.5 border-t border-[#F3E6D3] pt-3">
+            <div>
+              <label className="mb-1 flex items-center gap-1 text-[11px] font-bold text-[#7A5E48]">
+                <KeyRound className="h-3.5 w-3.5 text-[#F59E0B]" />
+                <span>硅基流动 API Key（可选覆盖，仅存本机）</span>
+              </label>
+              <input
+                type="password"
+                value={settings.siliconFlowApiKey ?? ''}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    siliconFlowApiKey: e.target.value.trim() || undefined,
+                  })
+                }
+                placeholder="pk-... 或 sk-...（已配 .env.local / 环境变量请留空）"
+                className="w-full rounded-xl border border-[#E5D3BD] bg-[#FFFDF8] px-3 py-2 text-xs font-medium text-[#5C4332] outline-none focus:border-[#F59E0B]"
+              />
+              {isOverridingServer && (
+                <button
+                  type="button"
+                  onClick={handleClearManualKey}
+                  className="mt-2 w-full rounded-xl border border-[#FCD34D] bg-[#FEF3C7] px-3 py-1.5 text-[11px] font-black text-[#B45309] active:scale-[0.98]"
+                >
+                  清空手填 Key，改用服务端 .env.local
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={testingConn}
+                onClick={() => void handleTestConnection()}
+                className="rounded-xl border border-[#E5D3BD] bg-[#FFF8EE] px-3 py-1.5 text-[11px] font-black text-[#D97706] active:scale-95 disabled:opacity-50"
+              >
+                {testingConn ? '测试中…' : '测试连接'}
+              </button>
+              {hasManualKey && !isOverridingServer && (
+                <button
+                  type="button"
+                  onClick={handleClearManualKey}
+                  className="rounded-xl border border-[#E5D3BD] bg-white px-3 py-1.5 text-[11px] font-bold text-[#8E715B]"
+                >
+                  清空输入框
+                </button>
+              )}
+            </div>
+
+            {testResult && (
+              <div
+                role="status"
+                className={`rounded-xl border px-3 py-2 text-[11px] font-bold ${
+                  testResult.ok
+                    ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                    : 'border-[#FECACA] bg-[#FEF2F2] text-[#DC2626]'
+                }`}
+              >
+                {testResult.ok
+                  ? `✅ 连接成功（来源：${testResult.keySource === 'header' ? '浏览器手填 Key' : '服务端 .env.local / 环境变量'}）`
+                  : testResult.error}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] font-bold text-[#9C826E]">
+                  出题大模型
+                </label>
+                <input
+                  type="text"
+                  value={settings.llmModel}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      llmModel: e.target.value || DEFAULT_LLM_MODEL,
+                    })
+                  }
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-[#FFFDF8] px-2.5 py-1.5 text-[11px] font-medium text-[#5C4332] outline-none focus:border-[#F59E0B]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-bold text-[#9C826E]">
+                  卡通生图模型
+                </label>
+                <input
+                  type="text"
+                  value={settings.imageModel}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      imageModel: e.target.value || DEFAULT_IMAGE_MODEL,
+                    })
+                  }
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-[#FFFDF8] px-2.5 py-1.5 text-[11px] font-medium text-[#5C4332] outline-none focus:border-[#F59E0B]"
+                />
+              </div>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#9C826E]">
+              获取密钥：登录 <strong>cloud.siliconflow.cn</strong> 创建 API Key；推荐线上部署时直接填进 Cloudflare Pages 环境变量 <code className="rounded bg-[#F2E5D3] px-1">SILICONFLOW_API_KEY</code>，手机端无需输入。
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Generator Card */}
+      <div className="rounded-3xl border-2 border-[#F2DFC6] bg-white p-4 shadow-sm">
+        <div className="flex items-center gap-2 text-sm font-black text-[#5C4332]">
+          <Wand2 className="h-4.5 w-4.5 text-[#F59E0B]" />
+          <span>按主题随机生成新图库 & 问题</span>
+        </div>
+        <p className="mt-1 text-[11px] font-medium text-[#9C826E]">
+          自动避开已有词条，绘制统一绘本风插画，并永久保存在本机离线复用！
+        </p>
+
+        {/* Choose expand existing or create new */}
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {expandableThemes.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTargetThemeId(t.id)}
+              className={`rounded-full border-2 px-3 py-1 text-[11px] font-extrabold transition-all ${
+                targetThemeId === t.id
+                  ? 'border-[#F59E0B] bg-[#FEF3C7] text-[#B45309]'
+                  : 'border-[#EDE0CE] bg-[#FFFCF7] text-[#8E715B]'
+              }`}
+            >
+              扩充「{t.zhTitle}」
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setTargetThemeId('new')}
+            className={`rounded-full border-2 px-3 py-1 text-[11px] font-extrabold transition-all ${
+              targetThemeId === 'new'
+                ? 'border-[#8B5CF6] bg-[#EDE9FE] text-[#6D28D9]'
+                : 'border-[#EDE0CE] bg-[#FFFCF7] text-[#8E715B]'
+            }`}
+          >
+            + 新建主题
+          </button>
+        </div>
+
+        {/* New theme name input + presets */}
+        {targetThemeId === 'new' && (
+          <div className="mt-3 space-y-2 rounded-2xl bg-[#FAF5FF] p-3">
+            <input
+              type="text"
+              value={customThemeName}
+              onChange={(e) => setCustomThemeName(e.target.value)}
+              placeholder="输入任意主题，如：恐龙世界、厨房用品"
+              className="w-full rounded-xl border-2 border-[#DDD6FE] bg-white px-3 py-2 text-xs font-bold text-[#5C4332] outline-none focus:border-[#8B5CF6]"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {PRESET_NEW_THEMES.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setCustomThemeName(preset)}
+                  className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                    customThemeName === preset
+                      ? 'bg-[#8B5CF6] text-white'
+                      : 'bg-white text-[#7C3AED]'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Count & Voice toggle */}
+        <div className="mt-3 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-bold text-[#7A5E48]">数量：</span>
+            {COUNT_OPTIONS.map((num) => (
+              <button
+                key={num}
+                type="button"
+                onClick={() => setCount(num)}
+                className={`rounded-full border px-3 py-1 text-[11px] font-black ${
+                  count === num
+                    ? 'border-[#F59E0B] bg-[#FEF3C7] text-[#B45309]'
+                    : 'border-[#E5D3BD] bg-white text-[#8E715B]'
+                }`}
+              >
+                {num}张
+              </button>
+            ))}
+          </div>
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#7A5E48]">
+            <input
+              type="checkbox"
+              checked={synthesizeVoice}
+              disabled={!settings.clonedVoiceUri}
+              onChange={(e) => setSynthesizeVoice(e.target.checked)}
+              className="h-4 w-4 accent-[#F59E0B]"
+            />
+            <span>{settings.clonedVoiceUri ? '同步克隆提问语音' : '未克隆音色（克隆后可同步生成语音）'}</span>
+          </label>
+        </div>
+
+        {/* Generate CTA */}
+        <button
+          type="button"
+          disabled={generating}
+          onClick={() => void handleGenerate()}
+          className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl border-b-4 border-[#D97706] bg-gradient-to-b from-[#FFB347] to-[#FF8C24] py-3.5 text-sm font-black text-white shadow-md transition-transform active:translate-y-0.5 active:scale-[0.99] disabled:opacity-60"
+        >
+          <Sparkles className="h-4.5 w-4.5" />
+          <span>{generating ? 'AI 正在创作中…' : '一键随机生成新图库'}</span>
+        </button>
+
+        {/* Progress Bar */}
+        {generating && (
+          <div className="mt-3 space-y-1.5">
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#F3E6D3]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#FF9F43] to-[#F59E0B] transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <p className="text-center text-[11px] font-bold text-[#C26A14]">
+              {progressMsg}
+            </p>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="mt-3 rounded-2xl border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11px] font-bold text-[#DC2626]"
+          >
+            {errorMsg}
+          </div>
+        )}
+      </div>
+
+      {/* Manage Custom Themes */}
+      {customThemes.length > 0 && (
+        <div className="rounded-3xl border-2 border-[#EDE0CE] bg-[#FFFCF5] p-3.5">
+          <div className="mb-2 text-xs font-black text-[#8E715B]">
+            已创建的 AI 主题（{customThemes.length}）
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {customThemes.map((ct) => (
+              <div
+                key={ct.id}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5D3BD] bg-white px-3 py-1 text-xs font-bold text-[#5C4332]"
+              >
+                <span>{ct.zhTitle}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteTheme(ct)}
+                  aria-label={`删除主题${ct.zhTitle}`}
+                  className="text-[#DC2626]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Manage Custom Cards */}
+      {customItems.length > 0 && (
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-black text-[#8E715B]">
+            已生成的 AI 卡片（{customItems.length} 张）
+          </h3>
+          <div className="grid grid-cols-2 gap-2.5">
+            {customItems.map((item) => {
+              const busy = busyCardId === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="flex flex-col rounded-2xl border-2 border-[#F2DFC6] bg-white p-2.5 shadow-sm"
+                >
+                  <div className="aspect-square w-full overflow-hidden rounded-xl bg-[#FFFDF7]">
+                    <img
+                      src={item.image}
+                      alt={item.zhName}
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                  <div className="mt-1.5 truncate text-center text-xs font-black text-[#5C4332]">
+                    {item.zhName}
+                  </div>
+                  <div className="truncate text-center text-[10px] font-medium text-[#9C826E]">
+                    {item.zhPrompt}
+                  </div>
+                  <div className="mt-2 flex items-center justify-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void speakPrompt(item, settings)}
+                      aria-label="试听提问"
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-[#E0F2FE] text-[#0284C7]"
+                    >
+                      <Volume2 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRedrawCard(item)}
+                      aria-label="重新绘图"
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309] disabled:opacity-40"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleDeleteCard(item)}
+                      aria-label="删除卡片"
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-[#FEE2E2] text-[#DC2626] disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

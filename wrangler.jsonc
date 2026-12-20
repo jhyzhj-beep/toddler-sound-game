@@ -1,0 +1,9 @@
+{
+  "name": "toddler-sound-game",
+  "main": "./server/worker.ts",
+  "compatibility_date": "2025-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS"
+  }
+}

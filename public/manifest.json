@@ -1,0 +1,18 @@
+{
+  "name": "宝宝听音识图启蒙小游戏",
+  "short_name": "听音识图",
+  "description": "专为2岁宝宝设计的听音选图启蒙小游戏，支持双语语音、爸妈录音和宝宝照片彩蛋。",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFF9EC",
+  "theme_color": "#FF9F43",
+  "icons": [
+    {
+      "src": "./assets/default-trophy.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}
