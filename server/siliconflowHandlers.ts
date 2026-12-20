@@ -15,6 +15,8 @@ export interface SiliconFlowEnv {
   SILICONFLOW_BASE_URL?: string;
   AI?: CloudflareAiBinding;
   CATALOG_KV?: CloudflareKvBinding;
+  SYNC_MODE?: 'local-lan' | 'cloudflare-kv';
+  LAN_URLS?: string[];
 }
 
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
@@ -123,6 +125,8 @@ export function handleHealth(env: SiliconFlowEnv): Response {
     serverKeyConfigured: Boolean(env.SILICONFLOW_API_KEY?.trim()),
     cfAiAvailable: Boolean(env.AI),
     cloudSyncAvailable: Boolean(env.CATALOG_KV),
+    syncMode: env.SYNC_MODE ?? (env.CATALOG_KV ? 'cloudflare-kv' : 'none'),
+    lanUrls: env.LAN_URLS ?? [],
     baseUrl: getBaseUrl(env),
   });
 }

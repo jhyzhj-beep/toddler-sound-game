@@ -37,7 +37,17 @@
 
 ---
 
-## 🌐 三、免费云端部署（Cloudflare Workers + AI + KV 自动同步）
+## 🏠 三、本机局域网 Wi-Fi 直连同步到安卓 APK（无需 Cloudflare）
+
+不想部署或连不上 Cloudflare 时，可以直接在家里电脑上做图、用 Wi-Fi 同步到手机 APK：
+1. 在电脑上运行 `npm run dev`（所有导入/AI 生成的图库和设置会自动保存到项目里的 `.local-kv/`，已加入 `.gitignore` 不会上传 GitHub）。
+2. 电脑打开 `http://localhost:5173` → **「设置与分享」**，页面会自动显示你的局域网地址（例如 `http://192.168.1.8:5173`）和可直接扫码的二维码。
+3. 手机和电脑连**同一个 Wi-Fi** → 打开手机 APK → 长按右上角「家长」2 秒 → **「设置与分享」** → 填入这个局域网地址（可直接输 `192.168.1.8:5173`，自动补全 `http://`）→ 点击 **「保存」**。
+4. 同步一次后所有图库自动缓存进手机本机，之后**关掉电脑或出门断网**宝宝也能随时离线玩！（如首次打包过旧版 APK，请重新运行一次 GitHub Actions `Build Android APK` 获取支持局域网明文 HTTP 的新版 APK。）
+
+---
+
+## 🌐 四、免费云端部署（Cloudflare Workers + AI + KV 自动同步）
 
 项目已内置 `wrangler.jsonc`：
 - **静态页面 + API 代理**：`server/worker.ts` + `dist/`

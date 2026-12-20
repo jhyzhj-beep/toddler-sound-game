@@ -18,6 +18,7 @@ if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
   const perms = [
     '<uses-permission android:name="android.permission.INTERNET" />',
+    '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
     '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
     '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
   ];
@@ -26,8 +27,14 @@ if (fs.existsSync(manifestPath)) {
       manifest = manifest.replace('<application', `    ${perm}\n    <application`);
     }
   }
+  if (!manifest.includes('android:usesCleartextTraffic')) {
+    manifest = manifest.replace(
+      '<application',
+      '<application android:usesCleartextTraffic="true"',
+    );
+  }
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Updated AndroidManifest.xml with audio permissions.');
+  console.log('Updated AndroidManifest.xml with audio permissions and cleartext LAN traffic.');
 }
 
 // 2. Patch MainActivity.java for immersive fullscreen, keep-screen-on, and WebView mic grant
@@ -63,6 +70,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -80,6 +88,10 @@ public class MainActivity extends BridgeActivity {
         }
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                this.bridge.getWebView().getSettings()
+                        .setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            }
             final WebChromeClient originalClient = this.bridge.getWebView().getWebChromeClient();
             this.bridge.getWebView().setWebChromeClient(new WebChromeClient() {
                 @Override

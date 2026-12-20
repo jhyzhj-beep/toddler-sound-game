@@ -39,4 +39,17 @@ describe('apiUrl helpers', () => {
       'https://toddler.example.workers.dev/api/catalog/image?id=abc',
     );
   });
+
+  it('auto-prepends http:// for LAN IPs and https:// for remote domains when scheme is omitted', () => {
+    (globalThis as { window?: unknown }).window = { localStorage: mockLocalStorage };
+    setCloudApiOrigin('192.168.1.8:5173/');
+    expect(getCloudApiOrigin()).toBe('http://192.168.1.8:5173');
+    expect(resolveCatalogImageUrl('./api/catalog/image?id=abc')).toBe(
+      'http://192.168.1.8:5173/api/catalog/image?id=abc',
+    );
+
+    setCloudApiOrigin('my-app.workers.dev');
+    expect(getCloudApiOrigin()).toBe('https://my-app.workers.dev');
+    expect(buildApiUrl('/api/catalog')).toBe('https://my-app.workers.dev/api/catalog');
+  });
 });

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { createLocalFileKv, detectLanUrls } from './server/localFileKv';
 import { routeSiliconFlowApi, type SiliconFlowEnv } from './server/siliconflowHandlers';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -17,7 +18,20 @@ function readNodeBody(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
+function resolvePortFromRequest(req: IncomingMessage, fallbackPort: number): number {
+  const hostHeader = req.headers.host || '';
+  const match = /:(\d+)$/.exec(hostHeader);
+  if (match) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (parsed > 0 && parsed <= 65535) return parsed;
+  }
+  return fallbackPort;
+}
+
 function createSiliconFlowProxyPlugin(env: SiliconFlowEnv): Plugin {
+  const localKv = createLocalFileKv(path.join(projectRoot, '.local-kv'));
+  let listeningPort = 5173;
+
   const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const rawUrl = req.url || '/';
     if (!rawUrl.startsWith('/api/')) {
@@ -26,7 +40,7 @@ function createSiliconFlowProxyPlugin(env: SiliconFlowEnv): Plugin {
     }
 
     try {
-      const host = req.headers.host || 'localhost:5173';
+      const host = req.headers.host || `localhost:${listeningPort}`;
       const url = `http://${host}${rawUrl}`;
       const method = (req.method || 'GET').toUpperCase();
       const headers = new Headers();
@@ -43,7 +57,15 @@ function createSiliconFlowProxyPlugin(env: SiliconFlowEnv): Plugin {
         body: bodyBuffer && bodyBuffer.length > 0 ? new Uint8Array(bodyBuffer) : undefined,
       });
 
-      const webRes = await routeSiliconFlowApi(webReq, env);
+      const reqPort = resolvePortFromRequest(req, listeningPort);
+      const reqEnv: SiliconFlowEnv = {
+        ...env,
+        CATALOG_KV: localKv,
+        SYNC_MODE: 'local-lan',
+        LAN_URLS: detectLanUrls(reqPort),
+      };
+
+      const webRes = await routeSiliconFlowApi(webReq, reqEnv);
       if (!webRes) {
         next();
         return;
@@ -69,11 +91,24 @@ function createSiliconFlowProxyPlugin(env: SiliconFlowEnv): Plugin {
   return {
     name: 'siliconflow-api-proxy',
     configureServer(server) {
+      server.httpServer?.once('listening', () => {
+        const addr = server.httpServer?.address();
+        if (addr && typeof addr === 'object' && addr.port) {
+          listeningPort = addr.port;
+        }
+      });
       server.middlewares.use((req, res, next) => {
         void middleware(req, res, next);
       });
     },
     configurePreviewServer(server) {
+      listeningPort = 4173;
+      server.httpServer?.once('listening', () => {
+        const addr = server.httpServer?.address();
+        if (addr && typeof addr === 'object' && addr.port) {
+          listeningPort = addr.port;
+        }
+      });
       server.middlewares.use((req, res, next) => {
         void middleware(req, res, next);
       });
@@ -94,6 +129,10 @@ export default defineConfig(({ mode }) => {
     server: {
       host: true,
       port: 5173,
+    },
+    preview: {
+      host: true,
+      port: 4173,
     },
   };
 });

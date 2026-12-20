@@ -1,7 +1,15 @@
 const CLOUD_API_ORIGIN_KEY = 'toddler-cloud-api-origin-v1';
 
+const LOCAL_HOST_PATTERN = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.|localhost)/i;
+
 function normalizeOrigin(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  const cleaned = raw.trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned;
+  }
+  const protocol = LOCAL_HOST_PATTERN.test(cleaned) ? 'http://' : 'https://';
+  return `${protocol}${cleaned}`;
 }
 
 export function isNativeAndroidApp(): boolean {

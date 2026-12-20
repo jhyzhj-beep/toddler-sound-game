@@ -29,7 +29,7 @@ export function DesktopStudioShell({
               宝宝听音识图 · 电脑家长工作台
             </h1>
             <p className="text-[11px] font-semibold text-[#9C826E]">
-              左侧管理主题与双语题库 · 右侧实时手机试玩预览 · 修改自动同步云端
+              左侧管理主题与双语题库 · 右侧实时手机试玩预览 · 修改自动同步（支持局域网 / 云端）
             </p>
           </div>
         </div>
@@ -42,7 +42,7 @@ export function DesktopStudioShell({
             className="inline-flex items-center gap-1.5 rounded-full border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-1.5 text-xs font-black text-[#15803D] transition-transform active:scale-95 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? '同步中…' : '立即同步云端'}</span>
+            <span>{syncing ? '同步中…' : '立即同步'}</span>
           </button>
           <button
             type="button"

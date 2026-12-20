@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Camera,
   Check,
+  Copy,
   Download,
   Eye,
   FolderPlus,
@@ -13,6 +14,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -32,6 +34,7 @@ import {
   updateLocalPhotoCaption,
   type StoredCustomTheme,
 } from '../services/storageService';
+import { checkApiHealth } from '../services/aiStudioService';
 import { stopSpeaking } from '../services/speechService';
 import { AiStudioTab } from './AiStudioTab';
 import { BatchThemeImportTab } from './BatchThemeImportTab';
@@ -92,6 +95,8 @@ export function ParentDashboard({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [cloudOriginDraft, setCloudOriginDraft] = useState<string>(() => getCloudApiOrigin());
   const [syncingCloud, setSyncingCloud] = useState(false);
+  const [syncMode, setSyncMode] = useState<'local-lan' | 'cloudflare-kv' | 'none'>('none');
+  const [lanUrls, setLanUrls] = useState<string[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -109,6 +114,26 @@ export function ParentDashboard({
     }
     setCaptionDrafts(drafts);
   }, [localPhotos]);
+
+  useEffect(() => {
+    if (activeTab !== 'settings') return;
+    let cancelled = false;
+    void checkApiHealth().then((health) => {
+      if (cancelled) return;
+      const mode = health.syncMode ?? (health.cloudSyncAvailable ? 'cloudflare-kv' : 'none');
+      setSyncMode(mode);
+      const urls = health.lanUrls ?? [];
+      setLanUrls(urls);
+      if (urls.length > 0) {
+        setShareUrl((prev) =>
+          !prev || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(prev) ? urls[0] : prev,
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     if (activeTab !== 'settings') return;
@@ -169,17 +194,36 @@ export function ParentDashboard({
     flashStatus('已删除该照片');
   };
 
+  const handleCopyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      flashStatus(`已复制：${text}`);
+    } catch {
+      flashStatus('复制失败，请手动选中复制');
+    }
+  };
+
   const handleSaveCloudOrigin = async () => {
     setCloudApiOrigin(cloudOriginDraft);
-    flashStatus(cloudOriginDraft.trim() ? '已保存云端同步地址' : '已切换为当前同源地址');
-    if (onSyncFromCloud) {
-      setSyncingCloud(true);
-      try {
-        await onSyncFromCloud();
-        flashStatus('已从云端刷新最新图库与玩法设置');
-      } finally {
-        setSyncingCloud(false);
+    const normalized = getCloudApiOrigin();
+    setCloudOriginDraft(normalized);
+    if (!onSyncFromCloud) {
+      flashStatus(normalized ? `已保存同步地址：${normalized}` : '已切换为当前同源地址');
+      return;
+    }
+    setSyncingCloud(true);
+    try {
+      const health = await checkApiHealth();
+      if (!health.ok) {
+        flashStatus('无法连接同步地址，请确认电脑已启动 npm run dev 且手机与电脑在同一 Wi-Fi');
+        return;
       }
+      setSyncMode(health.syncMode ?? (health.cloudSyncAvailable ? 'cloudflare-kv' : 'none'));
+      setLanUrls(health.lanUrls ?? []);
+      await onSyncFromCloud();
+      flashStatus('同步成功！已刷新最新图库与玩法设置');
+    } finally {
+      setSyncingCloud(false);
     }
   };
 
@@ -187,8 +231,15 @@ export function ParentDashboard({
     if (!onSyncFromCloud) return;
     setSyncingCloud(true);
     try {
+      const health = await checkApiHealth();
+      if (!health.ok) {
+        flashStatus('无法连接同步地址，请确认电脑已启动 npm run dev 且手机与电脑在同一 Wi-Fi');
+        return;
+      }
+      setSyncMode(health.syncMode ?? (health.cloudSyncAvailable ? 'cloudflare-kv' : 'none'));
+      setLanUrls(health.lanUrls ?? []);
       await onSyncFromCloud();
-      flashStatus('已从云端刷新最新图库与玩法设置');
+      flashStatus('同步成功！已刷新最新图库与玩法设置');
     } finally {
       setSyncingCloud(false);
     }
@@ -490,16 +541,48 @@ export function ParentDashboard({
                 </p>
               )}
 
+              {syncMode === 'local-lan' && lanUrls.length > 0 && (
+                <div className="mt-3 space-y-2 rounded-2xl border border-[#86EFAC] bg-white p-3">
+                  <div className="flex items-center gap-1.5 text-xs font-black text-[#15803D]">
+                    <Wifi className="h-4 w-4" />
+                    <span>本机局域网 Wi-Fi 同步已就绪（无需 Cloudflare）</span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#F0FDF4] px-2.5 py-2">
+                    <code className="min-w-0 flex-1 truncate text-[11px] font-black text-[#166534]">
+                      {lanUrls[0]}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(lanUrls[0])}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#15803D] px-2.5 py-1 text-[10px] font-black text-white active:scale-95"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>复制地址</span>
+                    </button>
+                  </div>
+                  {lanUrls.length > 1 && (
+                    <div className="text-[10px] font-medium text-[#166534]/80">
+                      备用地址：{lanUrls.slice(1).join(' 、 ')}
+                    </div>
+                  )}
+                  <ol className="list-decimal space-y-0.5 pl-4 text-[10px] font-medium text-[#166534]">
+                    <li>手机和电脑连接同一个 Wi-Fi（首次若连不上请放行 Windows 防火墙端口）。</li>
+                    <li>在手机 APK 的「家长 → 设置与分享」填入上面地址并点「保存」。</li>
+                    <li>同步完成后图库自动存进手机本机，关掉电脑或出门断网也能离线玩。</li>
+                  </ol>
+                </div>
+              )}
+
               <div className="mt-3 space-y-2 border-t border-[#BBF7D0] pt-3">
                 <label className="block text-[10px] font-bold text-[#166534]">
-                  云端同步地址（网页留空即可；安卓 .apk 可填写 Cloudflare 网址）：
+                  同步服务器地址（支持局域网电脑 IP 或 Cloudflare 网址；浏览器直接访问时留空）：
                 </label>
                 <div className="flex gap-2">
                   <input
                     type="url"
                     value={cloudOriginDraft}
                     onChange={(e) => setCloudOriginDraft(e.target.value)}
-                    placeholder="https://toddler-sound-game.xxx.workers.dev"
+                    placeholder="http://192.168.1.8:5173 或 https://xxx.workers.dev"
                     className="min-w-0 flex-1 rounded-xl border border-[#86EFAC] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#5C4332] outline-none focus:border-[#10B981]"
                   />
                   <button
@@ -518,7 +601,7 @@ export function ParentDashboard({
                     className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#86EFAC] bg-white py-2 text-[11px] font-black text-[#15803D] active:scale-[0.98] disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
-                    <span>{syncingCloud ? '同步中…' : '立即从云端刷新图库与设置'}</span>
+                    <span>{syncingCloud ? '同步中…' : '立即同步最新图库与设置'}</span>
                   </button>
                 )}
               </div>

@@ -21,6 +21,8 @@ export interface ApiHealthStatus {
   serverKeyConfigured: boolean;
   cfAiAvailable?: boolean;
   cloudSyncAvailable?: boolean;
+  syncMode?: 'local-lan' | 'cloudflare-kv' | 'none';
+  lanUrls?: string[];
   baseUrl?: string;
 }
 

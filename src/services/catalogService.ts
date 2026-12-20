@@ -110,6 +110,32 @@ interface CloudCatalogResponse {
   deletedItemIds?: string[];
 }
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('读取图片失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function itemMetaChanged(
+  localItem: StoredCustomItem,
+  remoteItem: Omit<StoredCustomItem, 'imageBlob'>,
+): boolean {
+  return (
+    localItem.theme !== remoteItem.theme ||
+    localItem.zhName !== remoteItem.zhName ||
+    localItem.enName !== remoteItem.enName ||
+    localItem.zhPrompt !== remoteItem.zhPrompt ||
+    localItem.enPrompt !== remoteItem.enPrompt ||
+    localItem.zhPraise !== remoteItem.zhPraise ||
+    localItem.enPraise !== remoteItem.enPraise ||
+    localItem.imagePrompt !== remoteItem.imagePrompt ||
+    (localItem.enImagePrompt ?? '') !== (remoteItem.enImagePrompt ?? '')
+  );
+}
+
 export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
   try {
     const res = await fetch(buildApiUrl('/api/catalog'), { cache: 'no-store' });
@@ -126,7 +152,7 @@ export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
     ]);
     let changed = false;
 
-    // 1. Propagate cloud deletions to local IndexedDB
+    // 1. Propagate remote deletions to local IndexedDB
     for (const lt of localThemes) {
       if (deletedThemeSet.has(lt.id)) {
         await deleteCustomTheme(lt.id);
@@ -140,41 +166,86 @@ export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
       }
     }
 
-    const remainingThemeIds = new Set(
-      localThemes.filter((t) => !deletedThemeSet.has(t.id)).map((t) => t.id),
+    const remainingThemes = localThemes.filter((t) => !deletedThemeSet.has(t.id));
+    const remainingItems = localItems.filter(
+      (i) => !deletedItemSet.has(i.id) && !deletedThemeSet.has(i.theme),
     );
-    const remainingItemIds = new Set(
-      localItems
-        .filter((i) => !deletedItemSet.has(i.id) && !deletedThemeSet.has(i.theme))
-        .map((i) => i.id),
-    );
+    const localThemeById = new Map(remainingThemes.map((t) => [t.id, t]));
+    const localItemById = new Map(remainingItems.map((i) => [i.id, i]));
 
-    // 2. Download missing cloud themes/items into local IndexedDB
-    for (const theme of data.themes ?? []) {
-      if (!theme?.id || deletedThemeSet.has(theme.id) || remainingThemeIds.has(theme.id)) continue;
-      await putCustomTheme(theme);
-      changed = true;
+    const remoteThemes = data.themes ?? [];
+    const remoteItems = data.items ?? [];
+    const remoteThemeIds = new Set(remoteThemes.map((t) => t.id));
+    const remoteItemIds = new Set(remoteItems.map((i) => i.id));
+
+    // 2. Download missing or updated remote themes/items into local IndexedDB
+    for (const theme of remoteThemes) {
+      if (!theme?.id || deletedThemeSet.has(theme.id)) continue;
+      const existing = localThemeById.get(theme.id);
+      if (
+        !existing ||
+        existing.zhTitle !== theme.zhTitle ||
+        existing.enTitle !== theme.enTitle
+      ) {
+        await putCustomTheme(theme);
+        changed = true;
+      }
     }
 
-    for (const item of data.items ?? []) {
+    for (const item of remoteItems) {
       if (
         !item?.id ||
         !item?.imageUrl ||
         deletedItemSet.has(item.id) ||
-        deletedThemeSet.has(item.theme) ||
-        remainingItemIds.has(item.id)
+        deletedThemeSet.has(item.theme)
       ) {
         continue;
       }
-      try {
-        const imgRes = await fetch(resolveCatalogImageUrl(item.imageUrl));
-        if (!imgRes.ok) continue;
-        const imageBlob = await imgRes.blob();
-        const { imageUrl: _url, ...rest } = item;
-        await putCustomItem({ ...rest, imageBlob });
+      const existing = localItemById.get(item.id);
+      const { imageUrl: _url, ...rest } = item;
+
+      if (!existing || (item.createdAt ?? 0) > (existing.createdAt ?? 0)) {
+        try {
+          const imgRes = await fetch(resolveCatalogImageUrl(item.imageUrl), { cache: 'no-store' });
+          if (!imgRes.ok) continue;
+          const imageBlob = await imgRes.blob();
+          await putCustomItem({ ...rest, imageBlob });
+          changed = true;
+        } catch {
+          // Skip failed image gracefully
+        }
+      } else if (itemMetaChanged(existing, rest)) {
+        await putCustomItem({ ...existing, ...rest, imageBlob: existing.imageBlob });
         changed = true;
+      }
+    }
+
+    // 3. Push any local-only themes/items that aren't on the sync server yet (e.g. pre-existing localhost data)
+    for (const lt of remainingThemes) {
+      if (remoteThemeIds.has(lt.id)) continue;
+      try {
+        await fetch(buildApiUrl('/api/catalog/theme'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(lt),
+        });
       } catch {
-        // Skip failed image gracefully
+        // Best effort push
+      }
+    }
+
+    for (const li of remainingItems) {
+      if (remoteItemIds.has(li.id)) continue;
+      try {
+        const imageBase64 = await blobToDataUrl(li.imageBlob);
+        const { imageBlob: _blob, ...meta } = li;
+        await fetch(buildApiUrl('/api/catalog/item'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...meta, imageBase64 }),
+        });
+      } catch {
+        // Best effort push
       }
     }
 
