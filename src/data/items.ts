@@ -2,6 +2,7 @@ export type ThemeId = string;
 export type ItemTheme = string;
 export type LanguageMode = 'zh' | 'en' | 'bilingual';
 export type CardCountSetting = 2 | 3 | 4 | 'auto';
+export type AiProviderMode = 'free' | 'siliconflow';
 
 export interface GameItem {
   id: string;
@@ -17,6 +18,7 @@ export interface GameItem {
   borderTint: string;
   isCustom?: boolean;
   imagePrompt?: string;
+  enImagePrompt?: string;
 }
 
 export interface ThemeMeta {
@@ -44,6 +46,7 @@ export interface GameSettings {
   clonedVoiceName?: string;
   clonedVoiceEnabled: boolean;
   siliconFlowApiKey?: string;
+  aiProvider: AiProviderMode;
   llmModel: string;
   imageModel: string;
 }
@@ -66,6 +69,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   voiceEnabled: true,
   hintAfterTwoMisses: true,
   clonedVoiceEnabled: true,
+  aiProvider: 'free',
   llmModel: DEFAULT_LLM_MODEL,
   imageModel: DEFAULT_IMAGE_MODEL,
 };

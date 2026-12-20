@@ -17,12 +17,87 @@ afterEach(() => {
 });
 
 describe('siliconflowHandlers', () => {
-  it('handleHealth reports whether server key is configured', async () => {
+  it('handleHealth reports whether server key and Cloudflare AI are configured', async () => {
     const resEmpty = await handleHealth({}).json();
-    expect(resEmpty).toMatchObject({ ok: true, serverKeyConfigured: false });
+    expect(resEmpty).toMatchObject({ ok: true, serverKeyConfigured: false, cfAiAvailable: false });
 
-    const resSet = await handleHealth({ SILICONFLOW_API_KEY: 'sk-test' }).json();
-    expect(resSet).toMatchObject({ ok: true, serverKeyConfigured: true });
+    const resSet = await handleHealth({
+      SILICONFLOW_API_KEY: 'sk-test',
+      AI: { run: vi.fn() },
+    }).json();
+    expect(resSet).toMatchObject({ ok: true, serverKeyConfigured: true, cfAiAvailable: true });
+  });
+
+  it('handleGenerateItems uses Cloudflare Workers AI in free mode with no SiliconFlow key', async () => {
+    const mockAiRun = vi.fn().mockResolvedValue({
+      response: JSON.stringify({
+        themeEnTitle: 'Dinosaur World',
+        items: [
+          {
+            zhName: '三角龙',
+            enName: 'Triceratops',
+            zhPrompt: '哪一个是三角龙呀？',
+            enPrompt: 'Where is the triceratops?',
+            zhPraise: '太棒啦！这就是三角龙！',
+            enPraise: 'Yay! That is the triceratops!',
+            zhImageDesc: '三个圆角和宽大颈盾，浅蓝色身体',
+            enImageDesc: 'a cute light-blue baby triceratops with three horns and a wide neck frill',
+          },
+        ],
+      }),
+    });
+
+    const req = new Request('http://localhost/api/generate-items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ themeName: '恐龙世界', count: 2, aiProvider: 'free' }),
+    });
+
+    const res = await handleGenerateItems(req, { AI: { run: mockAiRun } });
+    expect(res.status).toBe(200);
+    expect(mockAiRun).toHaveBeenCalledTimes(1);
+    const data = (await res.json()) as {
+      items: Array<{ zhName: string; imagePrompt: string; enImagePrompt: string }>;
+    };
+    expect(data.items[0].zhName).toBe('三角龙');
+    expect(data.items[0].imagePrompt).toContain('三角龙');
+    expect(data.items[0].enImagePrompt).toContain('triceratops');
+  });
+
+  it('handleGenerateImage uses Cloudflare FLUX in free mode and falls back to Pollinations', async () => {
+    const fakeJpg = new Uint8Array([255, 216, 255, 224]);
+    const b64 = btoa(String.fromCharCode(...fakeJpg));
+    const mockAiRun = vi.fn().mockResolvedValue({ image: b64 });
+
+    const reqCf = new Request('http://localhost/api/generate-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enPrompt: 'a cute baby triceratops', aiProvider: 'free' }),
+    });
+    const resCf = await handleGenerateImage(reqCf, { AI: { run: mockAiRun } });
+    expect(resCf.status).toBe(200);
+    expect(resCf.headers.get('X-Image-Provider')).toBe('cloudflare-flux');
+    expect(new Uint8Array(await resCf.arrayBuffer())).toEqual(fakeJpg);
+
+    // Fallback to Pollinations when env.AI throws
+    const pollImg = new Uint8Array([10, 20, 30]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(pollImg, { status: 200, headers: { 'Content-Type': 'image/jpeg' } }),
+      ),
+    );
+    const reqPoll = new Request('http://localhost/api/generate-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enPrompt: 'a cute baby stegosaurus', aiProvider: 'free' }),
+    });
+    const resPoll = await handleGenerateImage(reqPoll, {
+      AI: { run: vi.fn().mockRejectedValue(new Error('quota exceeded')) },
+    });
+    expect(resPoll.status).toBe(200);
+    expect(resPoll.headers.get('X-Image-Provider')).toBe('pollinations-flux');
+    expect(new Uint8Array(await resPoll.arrayBuffer())).toEqual(pollImg);
   });
 
   it('handleTestConnection reports keySource and upstream result accurately', async () => {
@@ -105,7 +180,7 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-items', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ themeName: '恐龙', count: 4, existingNames: ['小马'] }),
+      body: JSON.stringify({ themeName: '恐龙', count: 4, existingNames: ['小马'], aiProvider: 'siliconflow' }),
     });
 
     const res = await handleGenerateItems(req, { SILICONFLOW_API_KEY: 'sk-demo' });
@@ -142,7 +217,7 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-items', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ themeName: '恐龙世界', count: 12 }),
+      body: JSON.stringify({ themeName: '恐龙世界', count: 12, aiProvider: 'siliconflow' }),
     });
     const res = await handleGenerateItems(req, { SILICONFLOW_API_KEY: 'pk-demo' });
     expect(res.status).toBe(200);
@@ -170,7 +245,7 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-SiliconFlow-Key': 'sk-header' },
-      body: JSON.stringify({ prompt: '三角龙，三个圆角，儿童绘本' }),
+      body: JSON.stringify({ prompt: '三角龙，三个圆角，儿童绘本', aiProvider: 'siliconflow' }),
     });
 
     const res = await handleGenerateImage(req, {});

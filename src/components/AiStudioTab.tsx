@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  ImagePlus,
   KeyRound,
   RefreshCw,
   Sparkles,
@@ -17,6 +18,7 @@ import {
   type ThemeMeta,
 } from '../data/items';
 import {
+  addManualCard,
   checkApiHealth,
   generateThemePack,
   regenerateCardImage,
@@ -79,6 +81,14 @@ export function AiStudioTab({
   const [errorMsg, setErrorMsg] = useState('');
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
 
+  // Manual gallery card creator state
+  const [showManualCard, setShowManualCard] = useState(false);
+  const [manualZhName, setManualZhName] = useState('');
+  const [manualEnName, setManualEnName] = useState('');
+  const [manualFile, setManualFile] = useState<File | null>(null);
+  const [manualSaving, setManualSaving] = useState(false);
+  const manualFileRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     let active = true;
     setTestResult(null);
@@ -86,8 +96,9 @@ export function AiStudioTab({
       if (!active) return;
       setHealth(res);
       if (
-        (!res.serverKeyConfigured && !settings.siliconFlowApiKey) ||
-        (res.serverKeyConfigured && Boolean(settings.siliconFlowApiKey))
+        settings.aiProvider === 'siliconflow' &&
+        ((!res.serverKeyConfigured && !settings.siliconFlowApiKey) ||
+          (res.serverKeyConfigured && Boolean(settings.siliconFlowApiKey)))
       ) {
         setShowKeyConfig(true);
       }
@@ -95,9 +106,9 @@ export function AiStudioTab({
     return () => {
       active = false;
     };
-    // Only re-check when key changes
+    // Only re-check when key or provider changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.siliconFlowApiKey]);
+  }, [settings.siliconFlowApiKey, settings.aiProvider]);
 
   const expandableThemes = themes.filter((t) => t.id !== 'all');
   const selectedThemeObj = expandableThemes.find((t) => t.id === targetThemeId);
@@ -202,7 +213,42 @@ export function AiStudioTab({
     onFlashStatus(`已删除主题「${ct.zhTitle}」`);
   };
 
+  const handleSaveManualCard = async () => {
+    if (!manualFile) {
+      setErrorMsg('请先从相册选择一张图片。');
+      return;
+    }
+    if (!manualZhName.trim()) {
+      setErrorMsg('请填写图案的中文名称。');
+      return;
+    }
+    setErrorMsg('');
+    setManualSaving(true);
+    try {
+      const res = await addManualCard({
+        targetThemeId,
+        newThemeName: customThemeName,
+        zhName: manualZhName,
+        enName: manualEnName || undefined,
+        file: manualFile,
+      });
+      await onCatalogChanged();
+      if (targetThemeId === 'new') {
+        setTargetThemeId(res.themeId);
+      }
+      onFlashStatus(`已手动添加卡片「${manualZhName.trim()}」`);
+      setManualZhName('');
+      setManualEnName('');
+      setManualFile(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '添加失败，请重试。');
+    } finally {
+      setManualSaving(false);
+    }
+  };
+
   const customItems = items.filter((item) => item.isCustom);
+  const isFreeMode = settings.aiProvider !== 'siliconflow';
 
   return (
     <div className="mx-auto max-w-md space-y-4">
@@ -215,22 +261,28 @@ export function AiStudioTab({
         >
           <div className="flex items-center gap-2">
             <span
-              className={`h-2.5 w-2.5 rounded-full ${
-                isOverridingServer
-                  ? 'bg-[#F59E0B]'
-                  : hasApiKey
-                    ? 'bg-[#10B981]'
-                    : 'bg-[#F59E0B]'
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isFreeMode
+                  ? 'bg-[#10B981]'
+                  : isOverridingServer
+                    ? 'bg-[#F59E0B]'
+                    : hasApiKey
+                      ? 'bg-[#10B981]'
+                      : 'bg-[#F59E0B]'
               }`}
             />
             <span className="text-xs font-black text-[#5C4332]">
-              {isOverridingServer
-                ? '正在使用浏览器手填 Key（已覆盖服务端 .env.local）'
-                : health?.serverKeyConfigured
-                  ? '已连接服务端 SiliconFlow 密钥'
-                  : hasManualKey
-                    ? '已使用本机填入的 API Key'
-                    : '未检测到 API Key（点击配置）'}
+              {isFreeMode
+                ? health?.cfAiAvailable
+                  ? '免费 AI 引擎已就绪（Cloudflare FLUX · 无需充值）'
+                  : '免费 AI 引擎已就绪（免 Key 免费通道 · 无需充值）'
+                : isOverridingServer
+                  ? '正在使用浏览器手填 Key（已覆盖服务端 .env.local）'
+                  : health?.serverKeyConfigured
+                    ? '已连接服务端 SiliconFlow 密钥'
+                    : hasManualKey
+                      ? '已使用本机填入的 API Key'
+                      : '未检测到 API Key（点击配置）'}
             </span>
           </div>
           {showKeyConfig ? (
@@ -358,12 +410,43 @@ export function AiStudioTab({
 
       {/* Generator Card */}
       <div className="rounded-3xl border-2 border-[#F2DFC6] bg-white p-4 shadow-sm">
-        <div className="flex items-center gap-2 text-sm font-black text-[#5C4332]">
-          <Wand2 className="h-4.5 w-4.5 text-[#F59E0B]" />
-          <span>按主题随机生成新图库 & 问题</span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-black text-[#5C4332]">
+            <Wand2 className="h-4.5 w-4.5 text-[#F59E0B]" />
+            <span>按主题随机生成新图库 & 问题</span>
+          </div>
         </div>
-        <p className="mt-1 text-[11px] font-medium text-[#9C826E]">
-          自动避开已有词条，绘制统一绘本风插画，并永久保存在本机离线复用！
+
+        {/* Provider Toggle */}
+        <div className="mt-2.5 grid grid-cols-2 gap-1.5 rounded-2xl bg-[#FAF2E6] p-1">
+          <button
+            type="button"
+            onClick={() => onChangeSettings({ ...settings, aiProvider: 'free' })}
+            className={`rounded-xl py-1.5 text-[11px] font-black transition-all ${
+              isFreeMode
+                ? 'bg-white text-[#059669] shadow-sm'
+                : 'text-[#8E715B]'
+            }`}
+          >
+            免费通道（推荐 · 0元）
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeSettings({ ...settings, aiProvider: 'siliconflow' })}
+            className={`rounded-xl py-1.5 text-[11px] font-black transition-all ${
+              !isFreeMode
+                ? 'bg-white text-[#C26A14] shadow-sm'
+                : 'text-[#8E715B]'
+            }`}
+          >
+            硅基流动通道
+          </button>
+        </div>
+
+        <p className="mt-2 text-[11px] font-medium text-[#9C826E]">
+          {isFreeMode
+            ? '使用 Cloudflare FLUX（每日免费约50张）+ Pollinations 免 Key 自动兜底，图片永久存本机离线秒开。'
+            : '使用你的硅基流动 API Key 生成（若余额不足请切回「免费通道」）。'}
         </p>
 
         {/* Choose expand existing or create new */}
@@ -487,6 +570,79 @@ export function AiStudioTab({
             className="mt-3 rounded-2xl border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11px] font-bold text-[#DC2626]"
           >
             {errorMsg}
+          </div>
+        )}
+      </div>
+
+      {/* Manual Gallery Card Creator (Always Free Unlimited) */}
+      <div className="rounded-3xl border-2 border-[#EDE0CE] bg-[#FFFCF5] p-3.5">
+        <button
+          type="button"
+          onClick={() => setShowManualCard((v) => !v)}
+          className="flex w-full items-center justify-between text-left"
+        >
+          <div className="flex items-center gap-2">
+            <ImagePlus className="h-4 w-4 text-[#10B981]" />
+            <div>
+              <div className="text-xs font-black text-[#5C4332]">
+                从相册手动添加卡片（永久免费不限量）
+              </div>
+              <div className="text-[10px] font-medium text-[#9C826E]">
+                随时选自己喜欢的绘本图，填名字就能加入上面选中的主题
+              </div>
+            </div>
+          </div>
+          {showManualCard ? (
+            <ChevronUp className="h-4 w-4 text-[#8E715B]" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-[#8E715B]" />
+          )}
+        </button>
+
+        {showManualCard && (
+          <div className="mt-3 space-y-2.5 border-t border-[#EFE0CC] pt-3">
+            <input
+              ref={manualFileRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => {
+                setManualFile(e.target.files?.[0] ?? null);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => manualFileRef.current?.click()}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-[#6EE7B7] bg-[#ECFDF5] py-2.5 text-xs font-black text-[#059669] active:scale-[0.98]"
+            >
+              <ImagePlus className="h-4 w-4" />
+              <span>{manualFile ? `已选：${manualFile.name}` : '选择图片'}</span>
+            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={manualZhName}
+                onChange={(e) => setManualZhName(e.target.value)}
+                placeholder="中文名（如：挖掘机）"
+                className="rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-2 text-xs font-bold text-[#5C4332] outline-none focus:border-[#10B981]"
+              />
+              <input
+                type="text"
+                value={manualEnName}
+                onChange={(e) => setManualEnName(e.target.value)}
+                placeholder="英文名（可选）"
+                className="rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-2 text-xs font-bold text-[#5C4332] outline-none focus:border-[#10B981]"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={manualSaving}
+              onClick={() => void handleSaveManualCard()}
+              className="w-full rounded-xl bg-[#10B981] py-2.5 text-xs font-black text-white active:scale-[0.98] disabled:opacity-50"
+            >
+              {manualSaving ? '正在保存…' : `添加到「${targetThemeId === 'new' ? customThemeName || '新主题' : selectedThemeObj?.zhTitle || ''}」`}
+            </button>
           </div>
         )}
       </div>

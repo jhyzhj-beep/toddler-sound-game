@@ -121,6 +121,7 @@ export async function loadCatalog(): Promise<LoadedCatalog> {
       borderTint: ci.borderTint,
       isCustom: true,
       imagePrompt: ci.imagePrompt,
+      enImagePrompt: ci.enImagePrompt,
     };
   });
 

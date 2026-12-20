@@ -1,12 +1,19 @@
+export interface CloudflareAiBinding {
+  run: (model: string, inputs: Record<string, unknown>) => Promise<unknown>;
+}
+
 export interface SiliconFlowEnv {
   SILICONFLOW_API_KEY?: string;
   SILICONFLOW_BASE_URL?: string;
+  AI?: CloudflareAiBinding;
 }
 
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
 export const DEFAULT_LLM_MODEL = 'Qwen/Qwen3-30B-A3B-Instruct-2507';
 export const DEFAULT_IMAGE_MODEL = 'Kwai-Kolors/Kolors';
 export const VOICE_MODEL = 'FunAudioLLM/CosyVoice2-0.5B';
+export const CF_LLM_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+export const CF_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 const PASTEL_PALETTES = [
   { bgTint: '#FFF6E8', borderTint: '#F4C08A' },
@@ -19,6 +26,9 @@ const PASTEL_PALETTES = [
 
 export const ZH_STYLE_SUFFIX =
   '儿童绘本扁平卡通插画，单一主角居中完整展示，柔和马卡龙色调，圆润棕色粗描边，纯奶白色简洁背景，可爱微笑表情，无文字，无边框';
+
+export const EN_FLUX_STYLE_SUFFIX =
+  'cute children picture book flat cartoon illustration, single centered smiling subject, full body visible, soft pastel colors, bold rounded warm-brown outlines, clean solid warm cream-white background, toddler flashcard style, no text, no letters, no numbers, no border, no watermark';
 
 export const DEFAULT_NEGATIVE_PROMPT =
   '文字, 字母, 数字, 水印, 签名, 边框, 多个物体, 复杂背景, 写实照片, 模糊, 畸形, 多余肢体, 拼贴图, 人物';
@@ -102,6 +112,7 @@ export function handleHealth(env: SiliconFlowEnv): Response {
   return jsonResponse({
     ok: true,
     serverKeyConfigured: Boolean(env.SILICONFLOW_API_KEY?.trim()),
+    cfAiAvailable: Boolean(env.AI),
     baseUrl: getBaseUrl(env),
   });
 }
@@ -157,7 +168,63 @@ interface RawGeneratedItem {
   zhPraise?: string;
   enPraise?: string;
   zhImageDesc?: string;
+  enImageDesc?: string;
   imageSubject?: string;
+}
+
+function extractTextFromCfLlmResult(result: unknown): string {
+  if (!result) return '';
+  if (typeof result === 'string') return result;
+  if (typeof result === 'object') {
+    const obj = result as {
+      response?: unknown;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    if (typeof obj.response === 'string') return obj.response;
+    if (obj.response && typeof obj.response === 'object') {
+      return JSON.stringify(obj.response);
+    }
+    const content = obj.choices?.[0]?.message?.content;
+    if (typeof content === 'string') return content;
+  }
+  return '';
+}
+
+function extractJsonObject(raw: string): string {
+  const stripped = stripJsonFences(raw);
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return stripped.slice(firstBrace, lastBrace + 1);
+  }
+  return stripped;
+}
+
+function decodeBase64ToUint8Array(base64: string): Uint8Array {
+  const clean = base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function normalizeCfImageResult(result: unknown): Promise<Uint8Array | null> {
+  if (!result) return null;
+  if (result instanceof Uint8Array) return result;
+  if (result instanceof ArrayBuffer) return new Uint8Array(result);
+  if (typeof result === 'object') {
+    const obj = result as { image?: unknown };
+    if (typeof obj.image === 'string' && obj.image.length > 0) {
+      return decodeBase64ToUint8Array(obj.image);
+    }
+    if (typeof ReadableStream !== 'undefined' && result instanceof ReadableStream) {
+      const buf = await new Response(result).arrayBuffer();
+      return new Uint8Array(buf);
+    }
+  }
+  return null;
 }
 
 function normalizeRootZhName(name: string): string {
@@ -173,19 +240,12 @@ export async function handleGenerateItems(
   request: Request,
   env: SiliconFlowEnv,
 ): Promise<Response> {
-  const apiKey = resolveApiKey(request, env);
-  if (!apiKey) {
-    return jsonResponse(
-      { error: '未配置硅基流动 API Key，请在 Cloudflare 环境变量或家长专区填入密钥。' },
-      401,
-    );
-  }
-
   let body: {
     themeName?: string;
     count?: number;
     existingNames?: string[];
     llmModel?: string;
+    aiProvider?: 'free' | 'siliconflow';
   };
   try {
     body = (await request.json()) as typeof body;
@@ -196,6 +256,15 @@ export async function handleGenerateItems(
   const themeName = (body.themeName || '').trim();
   if (!themeName) {
     return jsonResponse({ error: '请输入想要生成的主题名称。' }, 400);
+  }
+
+  const aiProvider = body.aiProvider === 'siliconflow' ? 'siliconflow' : 'free';
+  const apiKey = resolveApiKey(request, env);
+  if (aiProvider === 'siliconflow' && !apiKey) {
+    return jsonResponse(
+      { error: '未配置硅基流动 API Key，请切换为「免费通道」或在家长专区填入密钥。' },
+      401,
+    );
   }
 
   const count = Math.max(2, Math.min(12, Math.round(Number(body.count) || 4)));
@@ -217,7 +286,7 @@ export async function handleGenerateItems(
 1. 所有词条必须 100% 严格属于「${themeName}」主题，绝不可混入普通鸟类、水果、蔬菜或无关背景物品；
 2. 禁止出现重复物种或“幼崽 / 宝宝 / 小号”变体（例如有了“三角龙”就不能再出“三角龙幼崽”）；
 3. 每个词条的中文名、英文名、画面描述必须 100% 准确对应，严禁把中文名按字面误译（如“剑龙”是背上有菱形骨板的恐龙而不是拿剑的恐龙，“腕龙”是长脖子恐龙而不是手臂）；
-4. zhImageDesc 必须用 18-35 个具体直白的中文字描写唯一主角的真实外观特征、颜色和标志性轮廓，禁止使用“像鸟”“像果子”“像番茄”等容易误导生图模型的比喻词；
+4. zhImageDesc 用 18-35 个具体直白的中文字描写唯一主角真实外观；enImageDesc 用 10-25 个准确的英文单词描写同一个唯一主角（颜色、外形、标志特征），绝不要包含无关物体词（如 bird/tomato）；
 5. zhPrompt 必须包含完整的 zhName，统一使用“哪一个是XXX呀？”或“找一找XXX在哪里？”句式，严禁使用“这是XXX吗？”这种是非问句。
 
 严格按以下 JSON 结构返回：
@@ -231,42 +300,109 @@ export async function handleGenerateItems(
       "enPrompt": "Where is the triceratops?",
       "zhPraise": "太棒啦！这就是三角龙！",
       "enPraise": "Yay! That is the triceratops!",
-      "zhImageDesc": "头部有三个明显圆润的角和宽大颈盾，身体圆胖，浅蓝色皮肤，四条短腿"
+      "zhImageDesc": "头部有三个明显圆润的角和宽大颈盾，身体圆胖，浅蓝色皮肤，四条短腿",
+      "enImageDesc": "a cute friendly light-blue baby triceratops dinosaur with three rounded horns and a wide neck frill"
     }
   ]
 }`;
 
-  const upstream = await fetch(`${getBaseUrl(env)}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      temperature: 0.4,
-      max_tokens: 3200,
-      response_format: { type: 'json_object' },
-    }),
-  });
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ];
 
-  if (!upstream.ok) {
-    const errText = await upstream.text();
-    return jsonResponse({ error: mapUpstreamError(upstream.status, errText) }, upstream.status);
-  }
+  let content = '';
+  let lastStatus = 502;
+  let lastErr = '';
 
-  const data = (await upstream.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+  const callSiliconFlowLlm = async (): Promise<boolean> => {
+    if (!apiKey) return false;
+    const upstream = await fetch(`${getBaseUrl(env)}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.4,
+        max_tokens: 3200,
+        response_format: { type: 'json_object' },
+      }),
+    });
+    if (!upstream.ok) {
+      lastStatus = upstream.status;
+      lastErr = mapUpstreamError(upstream.status, await upstream.text());
+      return false;
+    }
+    const data = (await upstream.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    content = data.choices?.[0]?.message?.content || '';
+    return Boolean(content.trim());
   };
-  const content = data.choices?.[0]?.message?.content || '';
+
+  if (aiProvider === 'siliconflow') {
+    const ok = await callSiliconFlowLlm();
+    if (!ok) {
+      return jsonResponse({ error: lastErr || '硅基流动出题失败，请稍后重试。' }, lastStatus);
+    }
+  } else {
+    // 1. Try Cloudflare Workers AI (10,000 free Neurons/day, zero API key)
+    if (env.AI) {
+      try {
+        const cfResult = await env.AI.run(CF_LLM_MODEL, {
+          messages,
+          temperature: 0.4,
+          max_tokens: 3200,
+        });
+        content = extractTextFromCfLlmResult(cfResult);
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : 'Cloudflare Workers AI 调用失败';
+      }
+    }
+
+    // 2. Fallback to Pollinations free keyless text API
+    if (!content.trim()) {
+      try {
+        const pollRes = await fetch('https://text.pollinations.ai/openai', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'openai',
+            messages,
+            temperature: 0.4,
+            response_format: { type: 'json_object' },
+          }),
+        });
+        if (pollRes.ok) {
+          const pollData = (await pollRes.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          content = pollData.choices?.[0]?.message?.content || '';
+        }
+      } catch {
+        // Continue to optional SiliconFlow fallback
+      }
+    }
+
+    // 3. Optional fallback to SiliconFlow if user configured a key
+    if (!content.trim() && apiKey) {
+      await callSiliconFlowLlm();
+    }
+
+    if (!content.trim()) {
+      return jsonResponse(
+        { error: lastErr || '免费出题通道暂时繁忙，请稍后再试一次。' },
+        502,
+      );
+    }
+  }
 
   let parsed: { themeEnTitle?: string; items?: RawGeneratedItem[] };
   try {
-    parsed = JSON.parse(stripJsonFences(content)) as typeof parsed;
+    parsed = JSON.parse(extractJsonObject(content)) as typeof parsed;
   } catch {
     return jsonResponse({ error: '大模型返回的题目格式解析失败，请再试一次。' }, 502);
   }
@@ -283,6 +419,9 @@ export async function handleGenerateItems(
       const enName = String(item.enName || zhName).trim();
       const zhDesc = String(item.zhImageDesc || item.imageSubject || `可爱的${zhName}`)
         .replace(/^[，,。\s]+|[，,。\s]+$/g, '')
+        .trim();
+      const enDesc = String(item.enImageDesc || item.imageSubject || `a cute friendly ${enName}`)
+        .replace(/^[,.\s]+|[,.\s]+$/g, '')
         .trim();
       const palette = PASTEL_PALETTES[idx % PASTEL_PALETTES.length];
 
@@ -319,6 +458,7 @@ export async function handleGenerateItems(
         zhPraise,
         enPraise,
         imagePrompt: `${zhName}，${zhDesc}，${ZH_STYLE_SUFFIX}`,
+        enImagePrompt: `${enDesc}, ${EN_FLUX_STYLE_SUFFIX}`,
         bgTint: palette.bgTint,
         borderTint: palette.borderTint,
       };
@@ -352,12 +492,13 @@ export async function handleGenerateImage(
   request: Request,
   env: SiliconFlowEnv,
 ): Promise<Response> {
-  const apiKey = resolveApiKey(request, env);
-  if (!apiKey) {
-    return jsonResponse({ error: '未配置硅基流动 API Key。' }, 401);
-  }
-
-  let body: { prompt?: string; negativePrompt?: string; imageModel?: string };
+  let body: {
+    prompt?: string;
+    enPrompt?: string;
+    negativePrompt?: string;
+    imageModel?: string;
+    aiProvider?: 'free' | 'siliconflow';
+  };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -365,59 +506,134 @@ export async function handleGenerateImage(
   }
 
   const prompt = (body.prompt || '').trim();
-  if (!prompt) {
+  const enPrompt = (body.enPrompt || '').trim();
+  if (!prompt && !enPrompt) {
     return jsonResponse({ error: '缺少绘图提示词。' }, 400);
   }
 
-  const model = (body.imageModel || DEFAULT_IMAGE_MODEL).trim() || DEFAULT_IMAGE_MODEL;
-  const negativePrompt = (body.negativePrompt || DEFAULT_NEGATIVE_PROMPT).trim();
+  const aiProvider = body.aiProvider === 'siliconflow' ? 'siliconflow' : 'free';
+  const apiKey = resolveApiKey(request, env);
+  const fluxPrompt = enPrompt || prompt;
 
-  const upstream = await fetch(`${getBaseUrl(env)}/images/generations`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      prompt,
-      negative_prompt: negativePrompt,
-      image_size: '1024x1024',
-      batch_size: 1,
-      num_inference_steps: 25,
-      guidance_scale: 7.5,
-    }),
-  });
+  const callSiliconFlowImage = async (): Promise<Response> => {
+    if (!apiKey) {
+      return jsonResponse({ error: '未配置硅基流动 API Key。' }, 401);
+    }
+    const model = (body.imageModel || DEFAULT_IMAGE_MODEL).trim() || DEFAULT_IMAGE_MODEL;
+    const negativePrompt = (body.negativePrompt || DEFAULT_NEGATIVE_PROMPT).trim();
 
-  if (!upstream.ok) {
-    const errText = await upstream.text();
-    return jsonResponse({ error: mapUpstreamError(upstream.status, errText) }, upstream.status);
-  }
+    const upstream = await fetch(`${getBaseUrl(env)}/images/generations`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        prompt: prompt || fluxPrompt,
+        negative_prompt: negativePrompt,
+        image_size: '1024x1024',
+        batch_size: 1,
+        num_inference_steps: 25,
+        guidance_scale: 7.5,
+      }),
+    });
 
-  const data = (await upstream.json()) as {
-    images?: Array<{ url?: string }>;
-    data?: Array<{ url?: string }>;
+    if (!upstream.ok) {
+      const errText = await upstream.text();
+      return jsonResponse({ error: mapUpstreamError(upstream.status, errText) }, upstream.status);
+    }
+
+    const data = (await upstream.json()) as {
+      images?: Array<{ url?: string }>;
+      data?: Array<{ url?: string }>;
+    };
+    const imgUrl = data.images?.[0]?.url || data.data?.[0]?.url;
+    if (!imgUrl) {
+      return jsonResponse({ error: '生图接口未返回有效图片地址。' }, 502);
+    }
+
+    const imgRes = await fetch(imgUrl);
+    if (!imgRes.ok) {
+      return jsonResponse({ error: '下载生成的卡通插画失败，请重试。' }, 502);
+    }
+
+    const contentType = imgRes.headers.get('Content-Type') || 'image/jpeg';
+    const imgBytes = await imgRes.arrayBuffer();
+    return new Response(imgBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'no-store',
+        'X-Image-Provider': 'siliconflow',
+      },
+    });
   };
-  const imgUrl = data.images?.[0]?.url || data.data?.[0]?.url;
-  if (!imgUrl) {
-    return jsonResponse({ error: '生图接口未返回有效图片地址。' }, 502);
+
+  if (aiProvider === 'siliconflow') {
+    return callSiliconFlowImage();
   }
 
-  const imgRes = await fetch(imgUrl);
-  if (!imgRes.ok) {
-    return jsonResponse({ error: '下载生成的卡通插画失败，请重试。' }, 502);
+  // 1. Cloudflare Workers AI: FLUX.1-schnell (10,000 free Neurons/day, zero API key)
+  if (env.AI) {
+    try {
+      const cfResult = await env.AI.run(CF_IMAGE_MODEL, {
+        prompt: fluxPrompt,
+        steps: 4,
+      });
+      const bytes = await normalizeCfImageResult(cfResult);
+      if (bytes && bytes.byteLength > 0) {
+        return new Response(bytes as unknown as BodyInit, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'Cache-Control': 'no-store',
+            'X-Image-Provider': 'cloudflare-flux',
+          },
+        });
+      }
+    } catch {
+      // Fall through to Pollinations free fallback
+    }
   }
 
-  const contentType = imgRes.headers.get('Content-Type') || 'image/jpeg';
-  const imgBytes = await imgRes.arrayBuffer();
+  // 2. Pollinations.ai free keyless FLUX fallback (also works in local npm run dev!)
+  try {
+    const seed = Math.floor(Math.random() * 1_000_000);
+    const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+      fluxPrompt,
+    )}?model=flux&width=768&height=768&seed=${seed}&nologo=true`;
+    const pollRes = await fetch(pollUrl);
+    const ct = pollRes.headers.get('Content-Type') || '';
+    if (pollRes.ok && ct.startsWith('image/')) {
+      const imgBytes = await pollRes.arrayBuffer();
+      if (imgBytes.byteLength > 0) {
+        return new Response(imgBytes, {
+          status: 200,
+          headers: {
+            'Content-Type': ct,
+            'Cache-Control': 'no-store',
+            'X-Image-Provider': 'pollinations-flux',
+          },
+        });
+      }
+    }
+  } catch {
+    // Fall through to optional SiliconFlow fallback
+  }
 
-  return new Response(imgBytes, {
-    status: 200,
-    headers: {
-      'Content-Type': contentType,
-      'Cache-Control': 'no-store',
+  // 3. Optional SiliconFlow fallback if configured
+  if (apiKey) {
+    const sfRes = await callSiliconFlowImage();
+    if (sfRes.ok) return sfRes;
+  }
+
+  return jsonResponse(
+    {
+      error: '免费生图通道暂时繁忙或今日额度已达上限，请稍后再试，或使用下方「相册手动添加卡片」。',
     },
-  });
+    502,
+  );
 }
 
 export async function handleVoiceClone(

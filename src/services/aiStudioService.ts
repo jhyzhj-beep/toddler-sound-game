@@ -15,6 +15,7 @@ import {
 export interface ApiHealthStatus {
   ok: boolean;
   serverKeyConfigured: boolean;
+  cfAiAvailable?: boolean;
   baseUrl?: string;
 }
 
@@ -26,6 +27,7 @@ export interface GeneratedDraftItem {
   zhPraise: string;
   enPraise: string;
   imagePrompt: string;
+  enImagePrompt?: string;
   bgTint: string;
   borderTint: string;
 }
@@ -123,13 +125,16 @@ export async function getOrSynthesizeClonedSpeech(
 export async function fetchGeneratedImageBlob(
   prompt: string,
   settings: GameSettings,
+  enPrompt?: string,
 ): Promise<Blob> {
   const res = await fetch('./api/generate-image', {
     method: 'POST',
     headers: buildAuthHeaders(settings),
     body: JSON.stringify({
       prompt,
+      enPrompt,
       imageModel: settings.imageModel,
+      aiProvider: settings.aiProvider,
     }),
   });
 
@@ -180,6 +185,7 @@ export async function generateThemePack(
       count,
       existingNames,
       llmModel: settings.llmModel,
+      aiProvider: settings.aiProvider,
     }),
   });
 
@@ -223,7 +229,11 @@ export async function generateThemePack(
       totalSteps,
     );
 
-    const imageBlob = await fetchGeneratedImageBlob(draft.imagePrompt, settings);
+    const imageBlob = await fetchGeneratedImageBlob(
+      draft.imagePrompt,
+      settings,
+      draft.enImagePrompt,
+    );
     const id = `ai-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`;
     const record: StoredCustomItem = {
       id,
@@ -235,6 +245,7 @@ export async function generateThemePack(
       zhPraise: draft.zhPraise,
       enPraise: draft.enPraise,
       imagePrompt: draft.imagePrompt,
+      enImagePrompt: draft.enImagePrompt,
       imageBlob,
       bgTint: draft.bgTint,
       borderTint: draft.borderTint,
@@ -273,8 +284,61 @@ export async function regenerateCardImage(
 ): Promise<void> {
   const existing = await getCustomItemById(itemId);
   if (!existing) throw new Error('找不到该自定义卡片');
-  const nextBlob = await fetchGeneratedImageBlob(existing.imagePrompt, settings);
+  const nextBlob = await fetchGeneratedImageBlob(
+    existing.imagePrompt,
+    settings,
+    existing.enImagePrompt,
+  );
   await putCustomItem({ ...existing, imageBlob: nextBlob });
+}
+
+export async function addManualCard(opts: {
+  targetThemeId: string;
+  newThemeName?: string;
+  zhName: string;
+  enName?: string;
+  file: File;
+}): Promise<{ themeId: string; itemId: string }> {
+  const zh = opts.zhName.trim();
+  if (!zh) throw new Error('请输入图案中文名称');
+  const en = (opts.enName || zh).trim();
+
+  let resolvedThemeId = opts.targetThemeId;
+  if (resolvedThemeId === 'new') {
+    const tName = (opts.newThemeName || '').trim();
+    if (!tName) throw new Error('请输入新主题名称');
+    resolvedThemeId = `custom-${Date.now().toString(36)}`;
+    const palette =
+      CUSTOM_THEME_PALETTES[Math.floor(Math.random() * CUSTOM_THEME_PALETTES.length)];
+    await putCustomTheme({
+      id: resolvedThemeId,
+      zhTitle: tName,
+      enTitle: tName,
+      cardBg: palette.cardBg,
+      cardBorder: palette.cardBorder,
+      accent: palette.accent,
+      createdAt: Date.now(),
+    });
+  }
+
+  const imageBlob = await compressImageFile(opts.file, 512, 0.85);
+  const itemId = `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  await putCustomItem({
+    id: itemId,
+    theme: resolvedThemeId,
+    zhName: zh,
+    enName: en,
+    zhPrompt: `哪一个是${zh}呀？`,
+    enPrompt: `Where is the ${en.toLowerCase()}?`,
+    zhPraise: `太棒啦！这就是${zh}！`,
+    enPraise: `Yay! That is the ${en.toLowerCase()}!`,
+    imagePrompt: zh,
+    imageBlob,
+    bgTint: '#FFF6E8',
+    borderTint: '#F4C08A',
+    createdAt: Date.now(),
+  });
+  return { themeId: resolvedThemeId, itemId };
 }
 
 export async function cloneParentVoice(opts: {

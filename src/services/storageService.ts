@@ -49,6 +49,7 @@ export interface StoredCustomItem {
   zhPraise: string;
   enPraise: string;
   imagePrompt: string;
+  enImagePrompt?: string;
   imageBlob: Blob;
   bgTint: string;
   borderTint: string;
@@ -489,6 +490,8 @@ export function loadSettings(): GameSettings {
         typeof parsed.siliconFlowApiKey === 'string' && parsed.siliconFlowApiKey.trim()
           ? parsed.siliconFlowApiKey.trim()
           : undefined,
+      aiProvider:
+        parsed.aiProvider === 'siliconflow' ? 'siliconflow' : 'free',
       llmModel:
         typeof parsed.llmModel === 'string' &&
         parsed.llmModel.trim() &&
