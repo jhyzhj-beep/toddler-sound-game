@@ -308,10 +308,11 @@ export function AiStudioTab({
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-[10px] font-bold text-[#9C826E]">
-                  出题大模型
+                  出题大模型（推荐免费 30B）
                 </label>
                 <input
                   type="text"
+                  list="llm-model-presets"
                   value={settings.llmModel}
                   onChange={(e) =>
                     onChangeSettings({
@@ -321,13 +322,18 @@ export function AiStudioTab({
                   }
                   className="w-full rounded-xl border border-[#E5D3BD] bg-[#FFFDF8] px-2.5 py-1.5 text-[11px] font-medium text-[#5C4332] outline-none focus:border-[#F59E0B]"
                 />
+                <datalist id="llm-model-presets">
+                  <option value="Qwen/Qwen3-30B-A3B-Instruct-2507" />
+                  <option value="Qwen/Qwen2.5-7B-Instruct" />
+                </datalist>
               </div>
               <div>
                 <label className="mb-1 block text-[10px] font-bold text-[#9C826E]">
-                  卡通生图模型
+                  卡通生图模型（推荐 Kolors）
                 </label>
                 <input
                   type="text"
+                  list="image-model-presets"
                   value={settings.imageModel}
                   onChange={(e) =>
                     onChangeSettings({
@@ -337,6 +343,10 @@ export function AiStudioTab({
                   }
                   className="w-full rounded-xl border border-[#E5D3BD] bg-[#FFFDF8] px-2.5 py-1.5 text-[11px] font-medium text-[#5C4332] outline-none focus:border-[#F59E0B]"
                 />
+                <datalist id="image-model-presets">
+                  <option value="Kwai-Kolors/Kolors" />
+                  <option value="Qwen/Qwen-Image" />
+                </datalist>
               </div>
             </div>
             <p className="text-[10px] leading-relaxed text-[#9C826E]">

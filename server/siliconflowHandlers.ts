@@ -4,7 +4,7 @@ export interface SiliconFlowEnv {
 }
 
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
-export const DEFAULT_LLM_MODEL = 'Qwen/Qwen2.5-7B-Instruct';
+export const DEFAULT_LLM_MODEL = 'Qwen/Qwen3-30B-A3B-Instruct-2507';
 export const DEFAULT_IMAGE_MODEL = 'Kwai-Kolors/Kolors';
 export const VOICE_MODEL = 'FunAudioLLM/CosyVoice2-0.5B';
 
@@ -17,8 +17,11 @@ const PASTEL_PALETTES = [
   { bgTint: '#FFFBE2', borderTint: '#F0D066' },
 ];
 
-const STYLE_PROMPT_SUFFIX =
-  'cute children picture book illustration, soft pastel colors, clean bold rounded warm-brown outlines, centered single friendly smiling subject on a solid warm cream-white (#FFFDF7) background, minimalist toddler flashcard style, adorable kawaii proportions, soft watercolor-vector finish, no text, no letters, no numbers, no border, no watermark, square 1:1 composition';
+export const ZH_STYLE_SUFFIX =
+  '儿童绘本扁平卡通插画，单一主角居中完整展示，柔和马卡龙色调，圆润棕色粗描边，纯奶白色简洁背景，可爱微笑表情，无文字，无边框';
+
+export const DEFAULT_NEGATIVE_PROMPT =
+  '文字, 字母, 数字, 水印, 签名, 边框, 多个物体, 复杂背景, 写实照片, 模糊, 畸形, 多余肢体, 拼贴图, 人物';
 
 function getBaseUrl(env: SiliconFlowEnv): string {
   return (env.SILICONFLOW_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
@@ -153,7 +156,17 @@ interface RawGeneratedItem {
   enPrompt?: string;
   zhPraise?: string;
   enPraise?: string;
+  zhImageDesc?: string;
   imageSubject?: string;
+}
+
+function normalizeRootZhName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/^小(?=[\u4e00-\u9fa5]{2,})/, '')
+    .replace(/(幼崽|宝宝|小号|迷你)$/g, '')
+    .trim();
 }
 
 export async function handleGenerateItems(
@@ -200,18 +213,25 @@ export async function handleGenerateItems(
     '你是专业的2岁幼儿早教绘本编辑。请严格输出合法JSON对象，不要包含任何额外说明或markdown。';
   const userPrompt = `请为主题「${themeName}」构思 ${count} 个非常适合2岁宝宝识别、外形特征鲜明、可爱具体、容易画成单独卡通卡片的物品。${avoidClause}
 
+严格要求：
+1. 所有词条必须 100% 严格属于「${themeName}」主题，绝不可混入普通鸟类、水果、蔬菜或无关背景物品；
+2. 禁止出现重复物种或“幼崽 / 宝宝 / 小号”变体（例如有了“三角龙”就不能再出“三角龙幼崽”）；
+3. 每个词条的中文名、英文名、画面描述必须 100% 准确对应，严禁把中文名按字面误译（如“剑龙”是背上有菱形骨板的恐龙而不是拿剑的恐龙，“腕龙”是长脖子恐龙而不是手臂）；
+4. zhImageDesc 必须用 18-35 个具体直白的中文字描写唯一主角的真实外观特征、颜色和标志性轮廓，禁止使用“像鸟”“像果子”“像番茄”等容易误导生图模型的比喻词；
+5. zhPrompt 必须包含完整的 zhName，统一使用“哪一个是XXX呀？”或“找一找XXX在哪里？”句式，严禁使用“这是XXX吗？”这种是非问句。
+
 严格按以下 JSON 结构返回：
 {
   "themeEnTitle": "English Theme Title",
   "items": [
     {
-      "zhName": "简短中文名（1-4字，如小恐龙）",
-      "enName": "Simple English Name (1-2 words)",
-      "zhPrompt": "温柔口语化的中文提问（如：哪一个是小恐龙呀？）",
-      "enPrompt": "Friendly English question (e.g. Where is the dinosaur?)",
-      "zhPraise": "热情表扬语（如：太棒啦！这就是小恐龙！）",
-      "enPraise": "Warm praise (e.g. Yay! That is the dinosaur!)",
-      "imageSubject": "English visual description of the single cute smiling object for illustration (e.g. a cute friendly baby green T-Rex dinosaur waving)"
+      "zhName": "简短准确中文名（1-4字，如三角龙）",
+      "enName": "Accurate English Name (1-2 words, e.g. Triceratops)",
+      "zhPrompt": "哪一个是三角龙呀？",
+      "enPrompt": "Where is the triceratops?",
+      "zhPraise": "太棒啦！这就是三角龙！",
+      "enPraise": "Yay! That is the triceratops!",
+      "zhImageDesc": "头部有三个明显圆润的角和宽大颈盾，身体圆胖，浅蓝色皮肤，四条短腿"
     }
   ]
 }`;
@@ -228,7 +248,7 @@ export async function handleGenerateItems(
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      temperature: 0.85,
+      temperature: 0.4,
       max_tokens: 3200,
       response_format: { type: 'json_object' },
     }),
@@ -252,24 +272,53 @@ export async function handleGenerateItems(
   }
 
   const existingSet = new Set(existingNames.map((n) => n.toLowerCase()));
-  const seenInBatch = new Set<string>();
+  const existingRootSet = new Set(existingNames.map(normalizeRootZhName).filter(Boolean));
+  const seenZhRoots = new Set<string>();
+  const seenEn = new Set<string>();
   const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
 
   const items = rawItems
     .map((item, idx) => {
       const zhName = String(item.zhName || '').trim();
       const enName = String(item.enName || zhName).trim();
-      const subject = String(item.imageSubject || `a cute friendly smiling ${enName}`).trim();
+      const zhDesc = String(item.zhImageDesc || item.imageSubject || `可爱的${zhName}`)
+        .replace(/^[，,。\s]+|[，,。\s]+$/g, '')
+        .trim();
       const palette = PASTEL_PALETTES[idx % PASTEL_PALETTES.length];
+
+      const rawZhPrompt = String(item.zhPrompt || '').trim();
+      const zhPrompt =
+        rawZhPrompt && rawZhPrompt.includes(zhName) && !/吗[？?]$/.test(rawZhPrompt)
+          ? rawZhPrompt
+          : `哪一个是${zhName}呀？`;
+
+      const rawZhPraise = String(item.zhPraise || '').trim();
+      const zhPraise =
+        rawZhPraise && rawZhPraise.includes(zhName)
+          ? rawZhPraise
+          : `太棒啦！这就是${zhName}！`;
+
+      const rawEnPrompt = String(item.enPrompt || '').trim();
+      const enLower = enName.toLowerCase();
+      const enPrompt =
+        rawEnPrompt && rawEnPrompt.toLowerCase().includes(enLower)
+          ? rawEnPrompt
+          : `Where is the ${enLower}?`;
+
+      const rawEnPraise = String(item.enPraise || '').trim();
+      const enPraise =
+        rawEnPraise && rawEnPraise.toLowerCase().includes(enLower)
+          ? rawEnPraise
+          : `Yay! That is the ${enLower}!`;
 
       return {
         zhName,
         enName,
-        zhPrompt: String(item.zhPrompt || `哪一个是${zhName}呀？`).trim(),
-        enPrompt: String(item.enPrompt || `Where is the ${enName.toLowerCase()}?`).trim(),
-        zhPraise: String(item.zhPraise || `太棒啦！这就是${zhName}！`).trim(),
-        enPraise: String(item.enPraise || `Yay! That is the ${enName.toLowerCase()}!`).trim(),
-        imagePrompt: `${subject}, ${STYLE_PROMPT_SUFFIX}`,
+        zhPrompt,
+        enPrompt,
+        zhPraise,
+        enPraise,
+        imagePrompt: `${zhName}，${zhDesc}，${ZH_STYLE_SUFFIX}`,
         bgTint: palette.bgTint,
         borderTint: palette.borderTint,
       };
@@ -277,10 +326,14 @@ export async function handleGenerateItems(
     .filter((item) => {
       if (!item.zhName) return false;
       const keyZh = item.zhName.toLowerCase();
+      const rootZh = normalizeRootZhName(item.zhName);
       const keyEn = item.enName.toLowerCase();
       if (existingSet.has(keyZh) || existingSet.has(keyEn)) return false;
-      if (seenInBatch.has(keyZh)) return false;
-      seenInBatch.add(keyZh);
+      if (rootZh && existingRootSet.has(rootZh)) return false;
+      if (rootZh && seenZhRoots.has(rootZh)) return false;
+      if (keyEn && seenEn.has(keyEn)) return false;
+      if (rootZh) seenZhRoots.add(rootZh);
+      if (keyEn) seenEn.add(keyEn);
       return true;
     })
     .slice(0, count);
@@ -304,7 +357,7 @@ export async function handleGenerateImage(
     return jsonResponse({ error: '未配置硅基流动 API Key。' }, 401);
   }
 
-  let body: { prompt?: string; imageModel?: string };
+  let body: { prompt?: string; negativePrompt?: string; imageModel?: string };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -317,6 +370,7 @@ export async function handleGenerateImage(
   }
 
   const model = (body.imageModel || DEFAULT_IMAGE_MODEL).trim() || DEFAULT_IMAGE_MODEL;
+  const negativePrompt = (body.negativePrompt || DEFAULT_NEGATIVE_PROMPT).trim();
 
   const upstream = await fetch(`${getBaseUrl(env)}/images/generations`, {
     method: 'POST',
@@ -327,9 +381,11 @@ export async function handleGenerateImage(
     body: JSON.stringify({
       model,
       prompt,
+      negative_prompt: negativePrompt,
       image_size: '1024x1024',
       batch_size: 1,
-      num_inference_steps: 20,
+      num_inference_steps: 25,
+      guidance_scale: 7.5,
     }),
   });
 

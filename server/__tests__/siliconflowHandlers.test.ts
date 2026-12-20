@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_NEGATIVE_PROMPT,
   handleGenerateImage,
   handleGenerateItems,
   handleHealth,
@@ -8,6 +9,7 @@ import {
   handleVoiceSpeak,
   mapUpstreamError,
   VOICE_MODEL,
+  ZH_STYLE_SUFFIX,
 } from '../siliconflowHandlers';
 
 afterEach(() => {
@@ -61,7 +63,7 @@ describe('siliconflowHandlers', () => {
     expect(mapUpstreamError(429, 'rate limit')).toContain('请求太快');
   });
 
-  it('handleGenerateItems filters duplicate names and attaches consistent style prompt', async () => {
+  it('handleGenerateItems filters duplicate/variant names, normalizes prompts, and uses Chinese-first imagePrompt', async () => {
     const mockFetch = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -71,9 +73,24 @@ describe('siliconflowHandlers', () => {
                 content: JSON.stringify({
                   themeEnTitle: 'Dinosaurs',
                   items: [
-                    { zhName: '霸王龙', enName: 'T-Rex', imageSubject: 'cute baby green T-Rex' },
-                    { zhName: '小马', enName: 'Horse', imageSubject: 'duplicate horse' },
-                    { zhName: '三角龙', enName: 'Triceratops', imageSubject: 'cute baby triceratops' },
+                    {
+                      zhName: '霸王龙',
+                      enName: 'T-Rex',
+                      zhPrompt: '这是霸王龙吗？',
+                      zhImageDesc: '大大的头和短短的前肢，绿色皮肤',
+                    },
+                    { zhName: '小马', enName: 'Horse', zhImageDesc: '棕色小马' },
+                    {
+                      zhName: '三角龙',
+                      enName: 'Triceratops',
+                      zhPrompt: '猜猜是谁呀？',
+                      zhImageDesc: '三个圆角和宽大颈盾，浅蓝色身体',
+                    },
+                    {
+                      zhName: '三角龙幼崽',
+                      enName: 'Baby Triceratops',
+                      zhImageDesc: '小三角龙',
+                    },
                   ],
                 }),
               },
@@ -88,15 +105,20 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-items', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ themeName: '恐龙', count: 2, existingNames: ['小马'] }),
+      body: JSON.stringify({ themeName: '恐龙', count: 4, existingNames: ['小马'] }),
     });
 
     const res = await handleGenerateItems(req, { SILICONFLOW_API_KEY: 'sk-demo' });
     expect(res.status).toBe(200);
-    const data = (await res.json()) as { themeEnTitle: string; items: Array<{ zhName: string; imagePrompt: string }> };
+    const data = (await res.json()) as {
+      themeEnTitle: string;
+      items: Array<{ zhName: string; zhPrompt: string; imagePrompt: string }>;
+    };
     expect(data.themeEnTitle).toBe('Dinosaurs');
     expect(data.items.map((i) => i.zhName)).toEqual(['霸王龙', '三角龙']);
-    expect(data.items[0].imagePrompt).toContain('cute children picture book illustration');
+    expect(data.items[0].zhPrompt).toBe('哪一个是霸王龙呀？');
+    expect(data.items[1].zhPrompt).toBe('哪一个是三角龙呀？');
+    expect(data.items[0].imagePrompt).toBe(`霸王龙，大大的头和短短的前肢，绿色皮肤，${ZH_STYLE_SUFFIX}`);
   });
 
   it('handleGenerateItems allows up to 12 items in one batch', async () => {
@@ -129,15 +151,17 @@ describe('siliconflowHandlers', () => {
     expect(sentBody?.max_tokens).toBe(3200);
   });
 
-  it('handleGenerateImage relays image binary from temporary URL', async () => {
+  it('handleGenerateImage relays image binary and passes negative_prompt and guidance_scale', async () => {
     const fakeImg = new Uint8Array([1, 2, 3, 4]);
+    let capturedBody: Record<string, unknown> | undefined;
     const mockFetch = vi
       .fn()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ images: [{ url: 'https://temp.example/a.jpg' }] }), {
+      .mockImplementationOnce(async (_url, init: RequestInit) => {
+        capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ images: [{ url: 'https://temp.example/a.jpg' }] }), {
           status: 200,
-        }),
-      )
+        });
+      })
       .mockResolvedValueOnce(
         new Response(fakeImg, { status: 200, headers: { 'Content-Type': 'image/jpeg' } }),
       );
@@ -146,12 +170,15 @@ describe('siliconflowHandlers', () => {
     const req = new Request('http://localhost/api/generate-image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-SiliconFlow-Key': 'sk-header' },
-      body: JSON.stringify({ prompt: 'a cute dinosaur' }),
+      body: JSON.stringify({ prompt: '三角龙，三个圆角，儿童绘本' }),
     });
 
     const res = await handleGenerateImage(req, {});
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('image/jpeg');
+    expect(capturedBody?.negative_prompt).toBe(DEFAULT_NEGATIVE_PROMPT);
+    expect(capturedBody?.guidance_scale).toBe(7.5);
+    expect(capturedBody?.num_inference_steps).toBe(25);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(fakeImg);
   });
 

@@ -55,7 +55,7 @@ export interface EasterEggPhoto {
   source: 'bundled' | 'local';
 }
 
-export const DEFAULT_LLM_MODEL = 'Qwen/Qwen2.5-7B-Instruct';
+export const DEFAULT_LLM_MODEL = 'Qwen/Qwen3-30B-A3B-Instruct-2507';
 export const DEFAULT_IMAGE_MODEL = 'Kwai-Kolors/Kolors';
 
 export const DEFAULT_SETTINGS: GameSettings = {

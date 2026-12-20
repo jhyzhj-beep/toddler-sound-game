@@ -490,7 +490,9 @@ export function loadSettings(): GameSettings {
           ? parsed.siliconFlowApiKey.trim()
           : undefined,
       llmModel:
-        typeof parsed.llmModel === 'string' && parsed.llmModel.trim()
+        typeof parsed.llmModel === 'string' &&
+        parsed.llmModel.trim() &&
+        parsed.llmModel.trim() !== 'Qwen/Qwen2.5-7B-Instruct'
           ? parsed.llmModel.trim()
           : DEFAULT_LLM_MODEL,
       imageModel:

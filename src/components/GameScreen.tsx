@@ -111,6 +111,31 @@ export function GameScreen({
     }
   }, [settings.cardCount, loadNextQuestion, totalCorrect]);
 
+  // Keep current question synced when catalog refreshes (e.g. redraw/delete in Parent Mode)
+  useEffect(() => {
+    if (pool.length === 0) return;
+    const poolMap = new Map(pool.map((item) => [item.id, item]));
+    const freshTarget = poolMap.get(question.target.id);
+    if (!freshTarget) {
+      loadNextQuestion(totalCorrect);
+      return;
+    }
+    const anyMissing = question.options.some((opt) => !poolMap.has(opt.id));
+    if (anyMissing) {
+      loadNextQuestion(totalCorrect);
+      return;
+    }
+    const anyChanged =
+      freshTarget.image !== question.target.image ||
+      question.options.some((opt) => poolMap.get(opt.id)?.image !== opt.image);
+    if (anyChanged) {
+      setQuestion({
+        target: freshTarget,
+        options: question.options.map((opt) => poolMap.get(opt.id) ?? opt),
+      });
+    }
+  }, [pool, question, loadNextQuestion, totalCorrect]);
+
   // Clean up timers and audio on unmount
   useEffect(() => {
     return () => {
