@@ -6,9 +6,44 @@ import {
 import { getOrSynthesizeClonedSpeech } from './aiStudioService';
 import { buildRecordingKey, getRecording } from './storageService';
 
+interface AndroidTtsBridge {
+  isAvailable?: () => boolean;
+  speak: (text: string, lang: string, rate: number, pitch: number, utteranceId: string) => void;
+  stop: () => void;
+}
+
+type AndroidTtsWindow = Window & {
+  AndroidTTS?: AndroidTtsBridge;
+  __onAndroidTtsDone?: (utteranceId: string) => void;
+};
+
 let currentAudio: HTMLAudioElement | null = null;
 let currentAudioUrl: string | null = null;
 let playGeneration = 0;
+let utteranceSeq = 0;
+const pendingAndroidTts = new Map<string, () => void>();
+
+function getAndroidTts(): AndroidTtsBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as AndroidTtsWindow).AndroidTTS;
+  if (!bridge || typeof bridge.speak !== 'function' || typeof bridge.stop !== 'function') {
+    return null;
+  }
+  return bridge;
+}
+
+function ensureAndroidTtsCallback(): void {
+  if (typeof window === 'undefined') return;
+  const win = window as AndroidTtsWindow;
+  if (typeof win.__onAndroidTtsDone === 'function') return;
+  win.__onAndroidTtsDone = (utteranceId: string) => {
+    const callback = pendingAndroidTts.get(utteranceId);
+    if (callback) {
+      pendingAndroidTts.delete(utteranceId);
+      callback();
+    }
+  };
+}
 
 function cleanupAudio(): void {
   if (currentAudio) {
@@ -27,6 +62,22 @@ function cleanupAudio(): void {
 export function stopSpeaking(): void {
   playGeneration += 1;
   cleanupAudio();
+
+  if (pendingAndroidTts.size > 0) {
+    const callbacks = Array.from(pendingAndroidTts.values());
+    pendingAndroidTts.clear();
+    callbacks.forEach((cb) => cb());
+  }
+
+  const androidTts = getAndroidTts();
+  if (androidTts) {
+    try {
+      androidTts.stop();
+    } catch {
+      // Ignore native TTS stop errors
+    }
+  }
+
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -109,6 +160,30 @@ function speakTtsSingle(text: string, lang: 'zh' | 'en', gen: number): Promise<v
       resolve();
       return;
     }
+
+    const androidTts = getAndroidTts();
+    if (androidTts) {
+      ensureAndroidTtsCallback();
+      const utteranceId = `u_${gen}_${++utteranceSeq}`;
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        window.clearTimeout(timeout);
+        pendingAndroidTts.delete(utteranceId);
+        resolve();
+      };
+      const timeout = window.setTimeout(done, 6000);
+      pendingAndroidTts.set(utteranceId, done);
+
+      try {
+        androidTts.speak(text, lang, 0.85, 1.1, utteranceId);
+      } catch {
+        done();
+      }
+      return;
+    }
+
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       resolve();
       return;
