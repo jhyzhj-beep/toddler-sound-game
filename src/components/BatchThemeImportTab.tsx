@@ -17,6 +17,8 @@ import {
   stripFileExtension,
   type ParsedCsvCardRow,
 } from '../utils/csvThemeParser';
+import { parseThemeXlsx, type ParsedXlsxCardRow } from '../utils/xlsxThemeParser';
+import { buildDefaultThemeXlsxBlob } from '../utils/xlsxThemeTemplate';
 import { saveCustomThemeBatch } from '../services/aiStudioService';
 
 interface BatchThemeImportTabProps {
@@ -27,7 +29,8 @@ interface BatchThemeImportTabProps {
 
 interface DraftRow {
   uid: string;
-  file: File;
+  file: File | null;
+  sourceName: string;
   previewUrl: string;
   zhName: string;
   enName: string;
@@ -40,6 +43,10 @@ interface DraftRow {
   zhPraiseEdited: boolean;
   enPraiseEdited: boolean;
   expanded: boolean;
+}
+
+function makeUid(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function makeDraftFromFile(file: File, csvMap: Map<string, ParsedCsvCardRow>): DraftRow {
@@ -56,8 +63,9 @@ function makeDraftFromFile(file: File, csvMap: Map<string, ParsedCsvCardRow>): D
   const enLabel = enName || zhName;
 
   return {
-    uid: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    uid: makeUid(),
     file,
+    sourceName: file.name,
     previewUrl: URL.createObjectURL(file),
     zhName,
     enName,
@@ -69,6 +77,39 @@ function makeDraftFromFile(file: File, csvMap: Map<string, ParsedCsvCardRow>): D
     enPromptEdited: Boolean(matched?.enPrompt),
     zhPraiseEdited: Boolean(matched?.zhPraise),
     enPraiseEdited: Boolean(matched?.enPraise),
+    expanded: false,
+  };
+}
+
+function makeDraftFromXlsxRow(row: ParsedXlsxCardRow): DraftRow {
+  const zhName = row.zhName.trim();
+  const enName = row.enName.trim();
+  const enLabel = enName || zhName;
+  let file: File | null = null;
+  let previewUrl = '';
+
+  if (row.imageBytes && row.imageBytes.byteLength > 0) {
+    const mimeType = row.imageMimeType || 'image/jpeg';
+    const filename = row.imageFilename || `${zhName || `card_${row.rowNumber}`}.jpg`;
+    file = new File([new Uint8Array(row.imageBytes)], filename, { type: mimeType });
+    previewUrl = URL.createObjectURL(file);
+  }
+
+  return {
+    uid: makeUid(),
+    file,
+    sourceName: file?.name || `excel_row_${row.rowNumber}`,
+    previewUrl,
+    zhName,
+    enName,
+    zhPrompt: row.zhPrompt || (zhName ? `哪一个是${zhName}呀？` : ''),
+    enPrompt: row.enPrompt || (enLabel ? `Where is the ${enLabel.toLowerCase()}?` : ''),
+    zhPraise: row.zhPraise || (zhName ? `太棒啦！这就是${zhName}！` : ''),
+    enPraise: row.enPraise || (enLabel ? `Yay! That is the ${enLabel.toLowerCase()}!` : ''),
+    zhPromptEdited: Boolean(row.zhPrompt),
+    enPromptEdited: Boolean(row.enPrompt),
+    zhPraiseEdited: Boolean(row.zhPraise),
+    enPraiseEdited: Boolean(row.enPraise),
     expanded: false,
   };
 }
@@ -85,6 +126,8 @@ export function BatchThemeImportTab({
 
   const [rows, setRows] = useState<DraftRow[]>([]);
   const [csvCount, setCsvCount] = useState(0);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progressMsg, setProgressMsg] = useState('');
@@ -101,16 +144,19 @@ export function BatchThemeImportTab({
 
   useEffect(() => {
     return () => {
-      rowsRef.current.forEach((r) => URL.revokeObjectURL(r.previewUrl));
+      rowsRef.current.forEach((r) => {
+        if (r.previewUrl) URL.revokeObjectURL(r.previewUrl);
+      });
     };
   }, []);
 
   const applyCsvToExistingRows = (map: Map<string, ParsedCsvCardRow>) => {
     setRows((prev) =>
       prev.map((row) => {
+        const keySource = row.file?.name || row.sourceName;
         const matched =
-          map.get(row.file.name.toLowerCase()) ||
-          map.get(stripFileExtension(row.file.name).toLowerCase()) ||
+          map.get(keySource.toLowerCase()) ||
+          map.get(stripFileExtension(keySource).toLowerCase()) ||
           (row.zhName ? map.get(row.zhName.toLowerCase()) : undefined);
         if (!matched) return row;
         const zhName = matched.zhName || row.zhName;
@@ -141,6 +187,16 @@ export function BatchThemeImportTab({
     if (fileList.length === 0) return;
     setErrorMsg('');
 
+    const legacyXls = fileList.filter((f) => /\.xls$/i.test(f.name));
+    if (legacyXls.length > 0) {
+      setErrorMsg('暂不支持旧版 .xls，请在 Excel 或 WPS 中另存为 .xlsx 格式后再导入。');
+    }
+
+    const xlsxFiles = fileList.filter(
+      (f) =>
+        /\.xlsx$/i.test(f.name) ||
+        f.type.includes('spreadsheetml'),
+    );
     const csvFiles = fileList.filter(
       (f) => f.name.toLowerCase().endsWith('.csv') || f.type.includes('csv'),
     );
@@ -149,6 +205,44 @@ export function BatchThemeImportTab({
         f.type.startsWith('image/') ||
         /\.(jpg|jpeg|png|webp|gif)$/i.test(f.name),
     );
+
+    if (xlsxFiles.length > 0) {
+      const nextDrafts: DraftRow[] = [];
+      const nextWarnings: string[] = [];
+      let suggestedTitle = '';
+
+      for (const xlsxFile of xlsxFiles) {
+        try {
+          const buffer = await xlsxFile.arrayBuffer();
+          const parsed = await parseThemeXlsx(buffer);
+          if (parsed.rows.length === 0) {
+            nextWarnings.push(`「${xlsxFile.name}」未识别到有效的卡片行，请检查表格内容。`);
+            continue;
+          }
+          if (!suggestedTitle && parsed.suggestedThemeTitle) {
+            suggestedTitle = parsed.suggestedThemeTitle;
+          }
+          parsed.rows.forEach((r) => nextDrafts.push(makeDraftFromXlsxRow(r)));
+          nextWarnings.push(...parsed.warnings);
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : `解析「${xlsxFile.name}」失败`);
+        }
+      }
+
+      if (targetThemeId === 'new' && !newThemeZhTitle.trim() && suggestedTitle) {
+        setNewThemeZhTitle(suggestedTitle);
+      }
+
+      if (nextDrafts.length > 0) {
+        setRows((prev) => [...prev, ...nextDrafts]);
+        const withImgCount = nextDrafts.filter((d) => d.file !== null).length;
+        onFlashStatus(`已从 Excel 解析 ${nextDrafts.length} 张卡片（含 ${withImgCount} 张嵌入图片）`);
+      }
+
+      if (nextWarnings.length > 0) {
+        setWarnings((prev) => [...prev, ...nextWarnings]);
+      }
+    }
 
     const activeCsvMap = new Map(csvMapRef.current);
     let parsedRows = 0;
@@ -170,6 +264,22 @@ export function BatchThemeImportTab({
       const newDrafts = imgFiles.map((file) => makeDraftFromFile(file, activeCsvMap));
       setRows((prev) => [...prev, ...newDrafts]);
     }
+  };
+
+  const replaceRowImage = (uid: string, file: File) => {
+    setErrorMsg('');
+    setRows((prev) =>
+      prev.map((row) => {
+        if (row.uid !== uid) return row;
+        if (row.previewUrl) URL.revokeObjectURL(row.previewUrl);
+        return {
+          ...row,
+          file,
+          sourceName: file.name,
+          previewUrl: URL.createObjectURL(file),
+        };
+      }),
+    );
   };
 
   const updateRow = (uid: string, patch: Partial<DraftRow>) => {
@@ -199,9 +309,37 @@ export function BatchThemeImportTab({
   const removeRow = (uid: string) => {
     setRows((prev) => {
       const target = prev.find((r) => r.uid === uid);
-      if (target) URL.revokeObjectURL(target.previewUrl);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((r) => r.uid !== uid);
     });
+  };
+
+  const handleDownloadXlsxTemplate = async () => {
+    setDownloadingTemplate(true);
+    setErrorMsg('');
+    try {
+      let blob: Blob;
+      try {
+        blob = await buildDefaultThemeXlsxBlob();
+      } catch {
+        const res = await fetch('./templates/自建主题带图示例.xlsx');
+        if (!res.ok) throw new Error('下载带图 Excel 示例失败');
+        blob = await res.blob();
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '自建主题带图示例.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onFlashStatus('已下载带图 Excel 示例（含 4 张内嵌卡通图）');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '生成带图 Excel 示例失败，请重试。');
+    } finally {
+      setDownloadingTemplate(false);
+    }
   };
 
   const handleDownloadTemplate = () => {
@@ -220,11 +358,19 @@ export function BatchThemeImportTab({
 
   const handleSaveBatch = async () => {
     if (rows.length === 0) {
-      setErrorMsg('请先拖入或选择至少一张图片。');
+      setErrorMsg('请先拖入带图 Excel（.xlsx）或选择至少一张图片。');
       return;
     }
     if (targetThemeId === 'new' && !newThemeZhTitle.trim()) {
       setErrorMsg('请先输入新主题的中文名称（如“认识家人”）。');
+      return;
+    }
+    const missingImgIndex = rows.findIndex((r) => !r.file);
+    if (missingImgIndex !== -1) {
+      const target = rows[missingImgIndex];
+      setErrorMsg(
+        `有卡片还没有配图（例如「${target.zhName || `#${missingImgIndex + 1}`}」），请点击左侧图片框补选图片或移除该行。`,
+      );
       return;
     }
     const missingZh = rows.find((r) => !r.zhName.trim());
@@ -243,7 +389,7 @@ export function BatchThemeImportTab({
         newThemeZhTitle,
         newThemeEnTitle,
         rows: rows.map((r) => ({
-          file: r.file,
+          file: r.file!,
           zhName: r.zhName,
           enName: r.enName,
           zhPrompt: r.zhPrompt,
@@ -257,8 +403,11 @@ export function BatchThemeImportTab({
         },
       });
       await onCatalogChanged();
-      rows.forEach((r) => URL.revokeObjectURL(r.previewUrl));
+      rows.forEach((r) => {
+        if (r.previewUrl) URL.revokeObjectURL(r.previewUrl);
+      });
       setRows([]);
+      setWarnings([]);
       setCsvCount(0);
       csvMapRef.current = new Map();
       setTargetThemeId(result.themeId);
@@ -281,17 +430,27 @@ export function BatchThemeImportTab({
             <FolderPlus className="h-4.5 w-4.5 text-[#10B981]" />
             <span>批量导入自建主题（含正确答案与双语题目）</span>
           </div>
-          <button
-            type="button"
-            onClick={handleDownloadTemplate}
-            className="inline-flex items-center gap-1 rounded-full border border-[#BBF7D0] bg-[#F0FDF4] px-3 py-1 text-[11px] font-black text-[#15803D] active:scale-95"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>下载 CSV 模板</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={downloadingTemplate}
+              onClick={() => void handleDownloadXlsxTemplate()}
+              className="inline-flex items-center gap-1 rounded-full border border-[#059669] bg-[#10B981] px-3 py-1 text-[11px] font-black text-white shadow-sm active:scale-95 disabled:opacity-60"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{downloadingTemplate ? '生成中…' : '下载带图 Excel 示例 (.xlsx)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadTemplate}
+              className="inline-flex items-center gap-1 rounded-full border border-[#BBF7D0] bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-bold text-[#15803D] active:scale-95"
+            >
+              <span>CSV 模板</span>
+            </button>
+          </div>
         </div>
         <p className="mt-1 text-[11px] font-medium text-[#9C826E]">
-          把图片按「<strong>爸爸.jpg</strong>」或「<strong>爸爸_Daddy.png</strong>」命名直接拖进来，系统自动填好正确答案和双语提问！也可以搭配 CSV 表格一键匹配导入。
+          最省心方式：先下载<strong>带图 Excel 示例（.xlsx）</strong>，用 Excel 或 WPS 改图改字保存后，把单个表格直接拖进来即可一键导入！也支持多图 + CSV 命名匹配。
         </p>
 
         {/* Choose target theme */}
@@ -346,7 +505,7 @@ export function BatchThemeImportTab({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*,.csv,text/csv"
+          accept="image/*,.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
           multiple
           onChange={(e) => {
             const list = Array.from(e.target.files ?? []);
@@ -374,18 +533,39 @@ export function BatchThemeImportTab({
           }`}
         >
           <div className="flex items-center gap-2 text-[#D97706]">
-            <ImagePlus className="h-6 w-6" />
-            <FileSpreadsheet className="h-5 w-5 text-[#10B981]" />
+            <FileSpreadsheet className="h-6 w-6 text-[#10B981]" />
+            <ImagePlus className="h-5 w-5" />
           </div>
           <p className="mt-2 text-xs font-black text-[#5C4332]">
-            点击或拖入多张图片（可同时拖入 CSV 表格自动匹配）
+            点击或拖入带图 Excel（.xlsx）或批量图片
           </p>
           <p className="mt-1 text-[10px] font-medium text-[#9C826E]">
-            支持 JPG / PNG / WebP，自动压缩为 512px 手机秒开尺寸
+            推荐直接修改下载的 .xlsx 示例后拖入（兼容 Excel 与 WPS 嵌入图片），也支持多图 + CSV 组合导入。
             {csvCount > 0 ? ` · 已加载 ${csvCount} 条 CSV 规则` : ''}
           </p>
         </div>
       </div>
+
+      {/* Warnings */}
+      {warnings.length > 0 && (
+        <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] font-medium text-[#B45309]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-black">导入提示</span>
+            <button
+              type="button"
+              onClick={() => setWarnings([])}
+              className="text-[10px] font-bold underline"
+            >
+              关闭
+            </button>
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+            {warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Draft Rows Editor */}
       {rows.length > 0 && (
@@ -397,8 +577,11 @@ export function BatchThemeImportTab({
             <button
               type="button"
               onClick={() => {
-                rows.forEach((r) => URL.revokeObjectURL(r.previewUrl));
+                rows.forEach((r) => {
+                  if (r.previewUrl) URL.revokeObjectURL(r.previewUrl);
+                });
                 setRows([]);
+                setWarnings([]);
               }}
               className="text-[11px] font-bold text-[#DC2626]"
             >
@@ -412,16 +595,38 @@ export function BatchThemeImportTab({
               className="rounded-2xl border-2 border-[#F2DFC6] bg-white p-3 shadow-sm"
             >
               <div className="flex gap-3">
-                <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-[#EFE0CC] bg-[#FFFDF7]">
-                  <img
-                    src={row.previewUrl}
-                    alt={row.zhName || row.file.name}
-                    className="h-full w-full object-cover"
+                <label className="group relative h-20 w-20 shrink-0 cursor-pointer overflow-hidden rounded-xl border border-[#EFE0CC] bg-[#FFFDF7]">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0];
+                      e.target.value = '';
+                      if (picked) replaceRowImage(row.uid, picked);
+                    }}
                   />
+                  {row.previewUrl ? (
+                    <>
+                      <img
+                        src={row.previewUrl}
+                        alt={row.zhName || row.sourceName}
+                        className="h-full w-full object-cover"
+                      />
+                      <span className="absolute inset-x-0 bottom-0 bg-[#5C4332]/70 py-0.5 text-center text-[9px] font-bold text-white opacity-0 transition-opacity group-hover:opacity-100">
+                        更换图片
+                      </span>
+                    </>
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center border-2 border-dashed border-[#F5B57C] bg-[#FFF8EE] text-[#D97706]">
+                      <ImagePlus className="h-5 w-5" />
+                      <span className="mt-1 text-[9px] font-black">点击补图</span>
+                    </div>
+                  )}
                   <span className="absolute top-1 left-1 rounded bg-[#5C4332]/80 px-1.5 py-0.5 text-[9px] font-bold text-white">
                     #{idx + 1}
                   </span>
-                </div>
+                </label>
 
                 <div className="min-w-0 flex-1 space-y-2">
                   <div className="grid grid-cols-2 gap-2">

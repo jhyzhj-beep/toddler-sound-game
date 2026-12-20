@@ -9,12 +9,14 @@
     "preview": "vite preview",
     "test": "vitest run",
     "sync-photos": "node scripts/sync-photos.mjs",
-    "configure-android": "node scripts/configure-android.mjs"
+    "configure-android": "node scripts/configure-android.mjs",
+    "generate-xlsx-template": "node scripts/generate-xlsx-template.mjs"
   },
   "dependencies": {
     "@capacitor/app": "^7.0.0",
     "@capacitor/core": "^7.0.0",
     "canvas-confetti": "^1.9.3",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.469.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
