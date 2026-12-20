@@ -4,6 +4,7 @@ import {
   type GameItem,
   type ThemeMeta,
 } from '../data/items';
+import { buildApiUrl, resolveCatalogImageUrl } from '../utils/apiUrl';
 import {
   deleteCustomItem,
   deleteCustomTheme,
@@ -111,7 +112,7 @@ interface CloudCatalogResponse {
 
 export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
   try {
-    const res = await fetch('./api/catalog', { cache: 'no-store' });
+    const res = await fetch(buildApiUrl('/api/catalog'), { cache: 'no-store' });
     if (!res.ok) return false;
     const data = (await res.json()) as CloudCatalogResponse;
     if (!data.enabled) return false;
@@ -166,7 +167,7 @@ export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
         continue;
       }
       try {
-        const imgRes = await fetch(item.imageUrl);
+        const imgRes = await fetch(resolveCatalogImageUrl(item.imageUrl));
         if (!imgRes.ok) continue;
         const imageBlob = await imgRes.blob();
         const { imageUrl: _url, ...rest } = item;

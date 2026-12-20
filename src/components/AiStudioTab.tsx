@@ -8,12 +8,15 @@ import {
   EyeOff,
   ImagePlus,
   KeyRound,
+  Pencil,
   RefreshCw,
+  Save,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_IMAGE_MODEL,
@@ -33,6 +36,7 @@ import {
   pushAllLocalCatalogToCloud,
   regenerateCardImage,
   testApiConnection,
+  updateCustomCard,
   type ApiHealthStatus,
   type ConnectionTestResult,
 } from '../services/aiStudioService';
@@ -102,6 +106,55 @@ export function AiStudioTab({
   const [packBusy, setPackBusy] = useState(false);
   const [confirmDeleteThemeId, setConfirmDeleteThemeId] = useState<string | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
+
+  // Inline card editor state
+  const [editingItem, setEditingItem] = useState<GameItem | null>(null);
+  const [editZhName, setEditZhName] = useState('');
+  const [editEnName, setEditEnName] = useState('');
+  const [editZhPrompt, setEditZhPrompt] = useState('');
+  const [editEnPrompt, setEditEnPrompt] = useState('');
+  const [editZhPraise, setEditZhPraise] = useState('');
+  const [editEnPraise, setEditEnPraise] = useState('');
+  const [editImageFile, setEditImageFile] = useState<File | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const editImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openEditCard = (item: GameItem) => {
+    setEditingItem(item);
+    setEditZhName(item.zhName);
+    setEditEnName(item.enName);
+    setEditZhPrompt(item.zhPrompt);
+    setEditEnPrompt(item.enPrompt);
+    setEditZhPraise(item.zhPraise);
+    setEditEnPraise(item.enPraise);
+    setEditImageFile(null);
+  };
+
+  const handleSaveCardEdit = async () => {
+    if (!editingItem) return;
+    setEditSaving(true);
+    setErrorMsg('');
+    try {
+      await updateCustomCard({
+        id: editingItem.id,
+        zhName: editZhName,
+        enName: editEnName,
+        zhPrompt: editZhPrompt,
+        enPrompt: editEnPrompt,
+        zhPraise: editZhPraise,
+        enPraise: editEnPraise,
+        newImageFile: editImageFile ?? undefined,
+      });
+      await onCatalogChanged();
+      onFlashStatus(`已更新「${editZhName.trim()}」的双语题目并同步`);
+      setEditingItem(null);
+      setEditImageFile(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '保存修改失败');
+    } finally {
+      setEditSaving(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -977,7 +1030,7 @@ export function AiStudioTab({
                   <div className="truncate text-center text-[10px] font-medium text-[#9C826E]">
                     {item.zhPrompt}
                   </div>
-                  <div className="mt-2 flex items-center justify-center gap-1.5">
+                  <div className="mt-2 flex items-center justify-center gap-1">
                     <button
                       type="button"
                       onClick={() => void speakPrompt(item, settings)}
@@ -985,6 +1038,14 @@ export function AiStudioTab({
                       className="flex h-7 w-7 items-center justify-center rounded-full bg-[#E0F2FE] text-[#0284C7]"
                     >
                       <Volume2 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditCard(item)}
+                      aria-label="编辑答案与双语"
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-[#DCFCE7] text-[#15803D]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
@@ -1008,6 +1069,140 @@ export function AiStudioTab({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Inline Card Editor Modal */}
+      {editingItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4"
+        >
+          <div className="w-full max-w-sm rounded-3xl border-2 border-[#F2DFC6] bg-[#FFF9EC] p-4 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-black text-[#5C4332]">
+                编辑卡片答案与双语题目
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-[#EFE0CC] text-[#5C4332]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-center gap-3">
+                <img
+                  src={editingItem.image}
+                  alt={editingItem.zhName}
+                  className="h-14 w-14 shrink-0 rounded-xl border border-[#E5D3BD] bg-white object-cover"
+                />
+                <input
+                  ref={editImageInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    setEditImageFile(e.target.files?.[0] ?? null);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => editImageInputRef.current?.click()}
+                  className="rounded-xl border border-[#E5D3BD] bg-white px-3 py-1.5 text-[11px] font-bold text-[#7A5E48]"
+                >
+                  {editImageFile ? `已换图：${editImageFile.name}` : '替换图片（可选）'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                    正确答案（中文）
+                  </label>
+                  <input
+                    type="text"
+                    value={editZhName}
+                    onChange={(e) => setEditZhName(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-bold text-[#5C4332]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                    英文名
+                  </label>
+                  <input
+                    type="text"
+                    value={editEnName}
+                    onChange={(e) => setEditEnName(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-bold text-[#5C4332]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                  中文提问
+                </label>
+                <input
+                  type="text"
+                  value={editZhPrompt}
+                  onChange={(e) => setEditZhPrompt(e.target.value)}
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-medium text-[#5C4332]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                  英文提问
+                </label>
+                <input
+                  type="text"
+                  value={editEnPrompt}
+                  onChange={(e) => setEditEnPrompt(e.target.value)}
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-medium text-[#5C4332]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                  答对中文夸奖
+                </label>
+                <input
+                  type="text"
+                  value={editZhPraise}
+                  onChange={(e) => setEditZhPraise(e.target.value)}
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-medium text-[#5C4332]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-0.5 block text-[10px] font-bold text-[#9C826E]">
+                  答对英文夸奖
+                </label>
+                <input
+                  type="text"
+                  value={editEnPraise}
+                  onChange={(e) => setEditEnPraise(e.target.value)}
+                  className="w-full rounded-xl border border-[#E5D3BD] bg-white px-2.5 py-1.5 font-medium text-[#5C4332]"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => void handleSaveCardEdit()}
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#10B981] py-2.5 text-xs font-black text-white shadow active:scale-[0.98] disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" />
+                <span>{editSaving ? '保存中…' : '保存修改并同步云端'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

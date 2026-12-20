@@ -1,0 +1,60 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloud_url:
+        description: 'Cloudflare Worker 同步网址（如 https://toddler-sound-game.xxx.workers.dev）'
+        required: false
+        type: string
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web assets with optional cloud sync URL
+        env:
+          VITE_API_BASE_URL: ${{ inputs.cloud_url || vars.CLOUD_API_URL || '' }}
+        run: npm run build
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Add and configure Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node scripts/configure-android.mjs
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: ./android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename and upload APK artifact
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk ./toddler-sound-game.apk
+
+      - name: Upload toddler-sound-game.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: toddler-sound-game-apk
+          path: ./toddler-sound-game.apk

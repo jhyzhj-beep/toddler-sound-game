@@ -1,75 +1,54 @@
-# 宝宝听音识图启蒙小游戏（v2 · AI 图库工坊 + 爸妈音色克隆）
+# 宝宝听音识图启蒙小游戏（v3 · PC 工作台 + 安卓 PWA/APK + 云端同步）
 
-专为 **2 岁宝宝**设计的手机触屏「听音选图」启蒙小游戏。支持通过 **Cloudflare Pages 免费 Serverless 代理 + 硅基流动 SiliconFlow** 实现**按主题无限随机生成卡通图库与问题**，以及**10 秒复刻爸妈音色自动播报所有新旧问题**，且所有生成的图片和语音自动永久缓存在本机浏览器 IndexedDB（二次播放零费用、离线秒开）。
-
-## ✨ 核心亮点
-
-1. **开箱即用 12 张 AI 统一画风绘本插画 + 1 张星星奖杯**：动物 / 水果 / 交通工具各 4 张（单张仅 12–26 KB，手机秒开）。
-2. **AI 图库工坊（家长专区 → AI 图库）**：
-   - 可随时给现有主题「扩充新卡片」，或自创任意新主题（内置恐龙世界、海洋动物、蔬菜宝宝、工程车、乐器家族、日常用品快捷标签）。
-   - 自动避开已有词条，使用 `Qwen/Qwen2.5-7B-Instruct` 构思适龄问题、`Kwai-Kolors/Kolors` 绘制统一绘本插画，支持单独重绘或删除。
-3. **专属音色克隆（家长专区 → 我的音色）**：
-   - 录一段 8～12 秒清晰人声（或上传已有录音文件），前端自动转码为标准 16kHz 单声道 WAV 并通过 `FunAudioLLM/CosyVoice2-0.5B` 复刻音色。
-   - **三层智能发声优先级**：`手动单条录音` → `你的克隆音色（自动永久缓存 MP3）` → `浏览器内置双语 TTS`。
-   - 支持**一键预生成全库提问语音**，也支持折叠式手动单条录制覆盖。
-4. **双模式宝宝照片彩蛋**：手机本机相册上传（自动压缩存 IndexedDB，隐私不离机）+ `public/easter-eggs/` 预置打包部署。
-5. **防误触家长专区**：右上角「家长」按钮需**长按 2 秒**（带圆形进度环）解锁。
+专为 **2 岁宝宝**设计的听音选图启蒙小游戏：**电脑端自动变身宽屏「家长工作台」**（批量导入自建主题、编辑双语题目、AI 生成图库、管理显隐删除、实时手机预览），**安卓手机端享受极简纯净宝宝全屏 App 体验**（离线 PWA 或原生 `.apk` 双形态），通过 **Cloudflare Workers + 免费 KV** 自动把图库和玩法设置同步到手机（宝宝照片与录音仍仅留手机本机保护隐私）。
 
 ---
 
-## 🔑 开启 AI 图库与声音克隆（硅基流动 SiliconFlow）
+## 💻 一、电脑端（PC）批量自建主题与双语编辑
 
-1. 前往 [cloud.siliconflow.cn](https://cloud.siliconflow.cn/) 注册并创建一个 **API Key**。
-2. **重要提示**：根据硅基流动官方要求，使用自定义音色克隆（CosyVoice2）前需在官网完成一次**实名认证**。
-3. **配置 API Key（二选一）**：
-   - **推荐（安全省心）**：在本地创建 `.env.local`（参考 `.env.example`）填入：
-     ```env
-     SILICONFLOW_API_KEY=sk-你的密钥
-     ```
-     线上部署到 **Cloudflare Pages** 时，在项目 **Settings → Environment variables** 添加同名变量 `SILICONFLOW_API_KEY`，手机端无需输入任何密钥。
-   - **免配置临时使用**：也可以直接打开游戏 → 长按右上角「家长」2 秒 → 「AI 图库」顶部展开填入 Key（仅保存在当前手机浏览器）。
+用电脑浏览器（宽度 `≥1024px`）打开你的 Cloudflare 网址，**无需长按 2 秒**，自动进入左右双栏工作台：
+- **方式 A：直接拖图批量建主题**
+  1. 在 **「自建导入」** 标签页输入主题名（如 `认识家人` / `My Family`）。
+  2. 把图片按 `爸爸.jpg` 或 `爸爸_Daddy.png` 命名后**一次性拖进上传区**，系统自动预填**正确答案（中/英）**与**双语提问/夸奖**。
+  3. 可逐张自由修改中文名、英文名、中文问题、英文问题与双语夸奖语，点击 **「一键保存并同步到手机」**。
+- **方式 B：Excel / CSV 双语模板自动匹配**
+  1. 点击 **「下载 CSV 模板」**，用 Excel 填好 `文件名,中文名,英文名,中文提问,英文提问,中文夸奖,英文夸奖`。
+  2. 将 `.csv` 和对应图片一起拖进上传区，自动精准匹配每张图与双语题目。
+- **随时二次编辑**：在 **「AI 图库」** 页面每张自定义卡片下方点击**绿色铅笔图标（编辑）**，即可随时修改正确答案、双语问题、夸奖语或替换图片。
 
 ---
 
-## 🚀 本地运行与手机扫码试玩
+## 📱 二、安卓手机端「像原生 App 一样」安装使用（二选一或双备）
+
+### 方案 1：标准离线 PWA（Chrome / Edge 一键安装，支持自动热更新）
+1. 安卓手机用 **Chrome 或 Edge** 打开你的 `https://toddler-sound-game.xxx.workers.dev` 网址。
+2. 长按右上角「家长」2 秒 →「设置与分享」→ 点击 **「一键安装到安卓桌面」**（或浏览器右上角菜单 → `添加到主屏幕 / 安装应用`）。
+3. 桌面生成独立「听音识图」图标，打开后**全屏无地址栏、防息屏、断网/地铁里也能秒开玩**，并自动拉取电脑同步的最新图库与设置。
+
+### 方案 2：真正安卓原生 `.apk` 安装包（GitHub 云端免费编译，无需装 Android Studio）
+1. 打开你的 GitHub 仓库 → **Actions** → 左侧选中 **`Build Android APK`** → 右侧点击 **`Run workflow`**。
+2. 在 **`cloud_url`** 输入框填入你的 Cloudflare 网址（如 `https://toddler-sound-game.xxx.workers.dev`）→ 点击运行。
+3. 等待约 3 分钟完成后，在运行结果页面底部 **Artifacts** 下载 **`toddler-sound-game-apk`**，解压出 `toddler-sound-game.apk` 发到安卓手机直接点击安装即可！
+   - 原生 APK 已内置：**沉浸式全屏、常亮防息屏、锁定返回键防宝宝误退、麦克风录音权限、全套离线图库**。
+
+---
+
+## 🌐 三、免费云端部署（Cloudflare Workers + AI + KV 自动同步）
+
+项目已内置 `wrangler.jsonc`：
+- **静态页面 + API 代理**：`server/worker.ts` + `dist/`
+- **免费 AI 生图/出题**：`"ai": { "binding": "AI" }`（每天 10,000 Neurons 永久免费，FLUX.1-schnell 每天可画约 50 张！）
+- **免费云端同步存储**：`"kv_namespaces": [{ "binding": "CATALOG_KV" }]`（自动同步自定义主题、卡片、墓碑删除与非隐私玩法设置）
+
+推送代码到 GitHub `main` 分支后，Cloudflare 自动完成构建部署。
+
+---
+
+## 🧪 本地开发与测试
 
 ```bash
 npm install
-npm run dev
-```
-
-`vite.config.ts` 已自动挂载本地 `/api/*` 代理中间件，与线上 Cloudflare Pages Functions 行为完全一致。确保手机和电脑连同一 Wi-Fi，在「家长专区 → 设置与分享」填入局域网地址生成二维码即可扫码试玩。
-
----
-
-## 🌐 免费部署到 Cloudflare Pages（推荐）
-
-由于本项目内置 `functions/api/*.ts` 无服务器代理（自动解决 CORS、保护 API Key、服务端代取临时图片防过期），**强烈推荐部署到 Cloudflare Pages**：
-
-1. 将项目推送到你的 GitHub / GitLab 仓库。
-2. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**。
-3. 构建配置填写：
-   - **Build command**: `npm run build`
-   - **Build output directory**: `dist`
-4. 在 **Settings → Environment variables** 添加 `SILICONFLOW_API_KEY`（Value 填入你的硅基流动密钥，可勾选 Encrypt），保存后重新部署即可。
-5. 手机打开生成的 `https://xxx.pages.dev` 网址，添加到主屏幕即可全屏使用（HTTPS 下麦克风录音与音色克隆 100% 可用）。
-
-> 如果只需要纯静态基础版（无需云端 AI 生成与克隆），也可以继续使用内置的 `.github/workflows/deploy-pages.yml` 部署到 GitHub Pages。
-
----
-
-## 📸 预置打包宝宝照片
-
-将照片放入 `public/easter-eggs/` 后运行：
-```bash
-npm run sync-photos
-```
-
----
-
-## 🧪 运行测试与构建
-
-```bash
-npm test
-npm run build
+npm run dev      # 启动本地开发服务（含 /api/* 中间件）
+npm test         # 运行全部单元测试
+npm run build    # TypeScript 类型检查 + 生产构建
 ```

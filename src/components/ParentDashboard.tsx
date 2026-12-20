@@ -3,9 +3,13 @@ import QRCode from 'qrcode';
 import {
   Camera,
   Check,
+  Download,
   Eye,
+  FolderPlus,
   Mic,
+  RefreshCw,
   Settings,
+  Smartphone,
   Sparkles,
   Trash2,
   Upload,
@@ -21,6 +25,7 @@ import {
   type ThemeMeta,
 } from '../data/items';
 import { compressImageFile } from '../utils/imageCompressor';
+import { getCloudApiOrigin, setCloudApiOrigin } from '../utils/apiUrl';
 import {
   addLocalPhoto,
   deleteLocalPhoto,
@@ -29,9 +34,10 @@ import {
 } from '../services/storageService';
 import { stopSpeaking } from '../services/speechService';
 import { AiStudioTab } from './AiStudioTab';
+import { BatchThemeImportTab } from './BatchThemeImportTab';
 import { VoiceCloneTab } from './VoiceCloneTab';
 
-type TabId = 'ai' | 'voice' | 'photos' | 'settings';
+type TabId = 'batch' | 'ai' | 'voice' | 'photos' | 'settings';
 
 interface ParentDashboardProps {
   settings: GameSettings;
@@ -40,11 +46,17 @@ interface ParentDashboardProps {
   customThemes: StoredCustomTheme[];
   localPhotos: EasterEggPhoto[];
   bundledPhotos: EasterEggPhoto[];
+  embedded?: boolean;
+  defaultTab?: TabId;
+  canInstallPwa?: boolean;
+  isStandalone?: boolean;
+  onInstallPwa?: () => Promise<boolean>;
+  onSyncFromCloud?: () => Promise<void>;
   onChangeSettings: (next: GameSettings) => void;
   onPhotosChanged: () => Promise<void>;
   onCatalogChanged: () => Promise<void>;
   onPreviewEgg: (photo: EasterEggPhoto | null) => void;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 const EGG_INTERVAL_OPTIONS = [2, 3, 4, 5, 8, 12];
@@ -56,22 +68,30 @@ export function ParentDashboard({
   customThemes,
   localPhotos,
   bundledPhotos,
+  embedded = false,
+  defaultTab = 'ai',
+  canInstallPwa = false,
+  isStandalone = false,
+  onInstallPwa,
+  onSyncFromCloud,
   onChangeSettings,
   onPhotosChanged,
   onCatalogChanged,
   onPreviewEgg,
   onClose,
 }: ParentDashboardProps) {
-  const [activeTab, setActiveTab] = useState<TabId>('ai');
+  const [activeTab, setActiveTab] = useState<TabId>(defaultTab);
   const [uploading, setUploading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [captionDrafts, setCaptionDrafts] = useState<Record<string, string>>({});
 
-  // Share QR state
+  // Share QR & Cloud Origin state
   const [shareUrl, setShareUrl] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.href : '',
   );
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [cloudOriginDraft, setCloudOriginDraft] = useState<string>(() => getCloudApiOrigin());
+  const [syncingCloud, setSyncingCloud] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -149,6 +169,31 @@ export function ParentDashboard({
     flashStatus('已删除该照片');
   };
 
+  const handleSaveCloudOrigin = async () => {
+    setCloudApiOrigin(cloudOriginDraft);
+    flashStatus(cloudOriginDraft.trim() ? '已保存云端同步地址' : '已切换为当前同源地址');
+    if (onSyncFromCloud) {
+      setSyncingCloud(true);
+      try {
+        await onSyncFromCloud();
+        flashStatus('已从云端刷新最新图库与玩法设置');
+      } finally {
+        setSyncingCloud(false);
+      }
+    }
+  };
+
+  const handleRefreshCloudNow = async () => {
+    if (!onSyncFromCloud) return;
+    setSyncingCloud(true);
+    try {
+      await onSyncFromCloud();
+      flashStatus('已从云端刷新最新图库与玩法设置');
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
+
   const updateSetting = <K extends keyof GameSettings>(
     key: K,
     value: GameSettings[K],
@@ -158,35 +203,44 @@ export function ParentDashboard({
 
   return (
     <div
-      role="dialog"
-      aria-modal="true"
-      className="fixed inset-0 z-50 flex flex-col bg-[#FFF9EC]"
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      className={
+        embedded
+          ? 'flex h-full w-full flex-col overflow-hidden bg-[#FFF9EC]'
+          : 'fixed inset-0 z-50 flex flex-col bg-[#FFF9EC]'
+      }
     >
-      {/* Header */}
-      <header className="flex items-center justify-between border-b-2 border-[#F0DFC8] bg-white px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-sm">
-        <div>
-          <h2 className="text-lg font-black text-[#5C4332]">家长专区</h2>
-          <p className="text-[11px] font-semibold text-[#9C826E]">
-            图库、语音缓存与照片默认仅保存在本机浏览器
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            stopSpeaking();
-            onClose();
-          }}
-          aria-label="关闭家长专区"
-          className="flex h-10 w-10 items-center justify-center rounded-full bg-[#F7EBDC] text-[#5C4332] active:scale-90"
-        >
-          <X className="h-5 w-5" />
-        </button>
-      </header>
+      {/* Header (modal mode only) */}
+      {!embedded && (
+        <header className="flex items-center justify-between border-b-2 border-[#F0DFC8] bg-white px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-sm">
+          <div>
+            <h2 className="text-lg font-black text-[#5C4332]">家长专区</h2>
+            <p className="text-[11px] font-semibold text-[#9C826E]">
+              图库与玩法设置云端同步 · 宝宝照片与录音仅存本机
+            </p>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={() => {
+                stopSpeaking();
+                onClose();
+              }}
+              aria-label="关闭家长专区"
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-[#F7EBDC] text-[#5C4332] active:scale-90"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          )}
+        </header>
+      )}
 
       {/* Tabs */}
-      <nav className="grid grid-cols-4 gap-1 border-b border-[#EFE0CC] bg-white px-2 py-2">
+      <nav className="grid shrink-0 grid-cols-5 gap-1 border-b border-[#EFE0CC] bg-white px-2 py-2">
         {(
           [
+            { id: 'batch', label: '自建导入', icon: FolderPlus },
             { id: 'ai', label: 'AI 图库', icon: Sparkles },
             { id: 'voice', label: '我的音色', icon: Mic },
             { id: 'photos', label: '照片彩蛋', icon: Camera },
@@ -199,7 +253,7 @@ export function ParentDashboard({
               key={id}
               type="button"
               onClick={() => setActiveTab(id)}
-              className={`flex flex-col items-center gap-1 rounded-2xl py-2 text-[11px] font-extrabold transition-colors ${
+              className={`flex flex-col items-center gap-1 rounded-2xl py-2 text-[10px] font-extrabold transition-colors sm:text-[11px] ${
                 active
                   ? 'bg-[#FFF0D1] text-[#C26A14]'
                   : 'text-[#8E715B] active:bg-[#FAF2E6]'
@@ -216,14 +270,22 @@ export function ParentDashboard({
       {statusMsg && (
         <div
           role="status"
-          className="mx-auto mt-2 rounded-full bg-[#5C4332] px-4 py-1.5 text-xs font-bold text-white shadow"
+          className="mx-auto mt-2 shrink-0 rounded-full bg-[#5C4332] px-4 py-1.5 text-xs font-bold text-white shadow"
         >
           {statusMsg}
         </div>
       )}
 
       {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+        {activeTab === 'batch' && (
+          <BatchThemeImportTab
+            themes={themes}
+            onCatalogChanged={onCatalogChanged}
+            onFlashStatus={flashStatus}
+          />
+        )}
+
         {activeTab === 'ai' && (
           <AiStudioTab
             settings={settings}
@@ -290,7 +352,7 @@ export function ParentDashboard({
                 <span>{uploading ? '正在压缩并保存…' : '从手机相册上传宝宝照片'}</span>
               </button>
               <p className="mt-2 text-[11px] font-medium text-[#9C826E]">
-                自动压缩到适合手机快速加载的尺寸，仅保存在当前手机浏览器，不会上传到任何服务器。
+                宝宝照片仅保存在当前手机浏览器，不会上传到云端服务器，隐私更安全。
               </p>
               <button
                 type="button"
@@ -400,6 +462,68 @@ export function ParentDashboard({
 
         {activeTab === 'settings' && (
           <div className="mx-auto max-w-md space-y-4">
+            {/* Android App Install & Cloud Sync Config */}
+            <div className="rounded-3xl border-2 border-[#BBF7D0] bg-[#F0FDF4] p-4 shadow-sm">
+              <div className="flex items-center gap-2 text-sm font-black text-[#15803D]">
+                <Smartphone className="h-4.5 w-4.5" />
+                <span>安卓手机 App 安装 & 云端同步</span>
+              </div>
+
+              {canInstallPwa && onInstallPwa ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onInstallPwa().then((ok) => {
+                      if (ok) flashStatus('已安装到安卓桌面！');
+                    });
+                  }}
+                  className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#10B981] py-2.5 text-xs font-black text-white shadow active:scale-[0.98]"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>一键安装到安卓桌面（全屏离线版）</span>
+                </button>
+              ) : (
+                <p className="mt-1.5 text-[11px] font-medium text-[#166534]">
+                  {isStandalone
+                    ? '✅ 当前已处于全屏独立 App 模式运行。'
+                    : '安卓手机用 Chrome / Edge 打开网址 → 菜单「添加到主屏幕 / 安装应用」即可变成无地址栏 App；也可在 GitHub Actions 一键下载原生 .apk 安装包。'}
+                </p>
+              )}
+
+              <div className="mt-3 space-y-2 border-t border-[#BBF7D0] pt-3">
+                <label className="block text-[10px] font-bold text-[#166534]">
+                  云端同步地址（网页留空即可；安卓 .apk 可填写 Cloudflare 网址）：
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={cloudOriginDraft}
+                    onChange={(e) => setCloudOriginDraft(e.target.value)}
+                    placeholder="https://toddler-sound-game.xxx.workers.dev"
+                    className="min-w-0 flex-1 rounded-xl border border-[#86EFAC] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#5C4332] outline-none focus:border-[#10B981]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCloudOrigin()}
+                    className="shrink-0 rounded-xl bg-[#15803D] px-3 py-1.5 text-[11px] font-black text-white"
+                  >
+                    保存
+                  </button>
+                </div>
+                {onSyncFromCloud && (
+                  <button
+                    type="button"
+                    disabled={syncingCloud}
+                    onClick={() => void handleRefreshCloudNow()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#86EFAC] bg-white py-2 text-[11px] font-black text-[#15803D] active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
+                    <span>{syncingCloud ? '同步中…' : '立即从云端刷新图库与设置'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Language */}
             <div className="rounded-3xl border-2 border-[#F2DFC6] bg-white p-4 shadow-sm">
               <div className="mb-2.5 text-sm font-black text-[#5C4332]">
@@ -490,7 +614,7 @@ export function ParentDashboard({
                 手机扫码直接打开
               </div>
               <p className="mt-1 text-xs font-medium text-[#9C826E]">
-                部署后，把下方网址替换为正式域名即可生成永久二维码
+                手机与电脑用同一个网址时，图库与设置自动保持同步
               </p>
 
               <div className="my-4 flex h-[200px] w-[200px] items-center justify-center rounded-3xl border-2 border-[#F2E5D3] bg-white p-2 shadow-inner">
@@ -514,28 +638,6 @@ export function ParentDashboard({
                 placeholder="https://你的域名/"
                 className="w-full rounded-2xl border-2 border-[#E5D3BD] bg-[#FFFDF8] px-3 py-2 text-center text-xs font-bold text-[#5C4332] outline-none focus:border-[#F59E0B]"
               />
-            </div>
-
-            <div className="rounded-3xl border-2 border-[#EDE0CE] bg-[#FFFCF5] p-4 text-xs leading-relaxed text-[#7A5E48]">
-              <h3 className="mb-1.5 font-black text-[#5C4332]">
-                免费部署说明（支持 AI 图库与音色克隆）
-              </h3>
-              <ul className="list-disc space-y-1 pl-4 font-medium">
-                <li>
-                  <strong>Cloudflare Pages（强烈推荐）</strong>：推送仓库后连接 Cloudflare Pages，构建命令填
-                  <code className="mx-1 rounded bg-[#F2E5D3] px-1">npm run build</code>
-                  ，输出目录填
-                  <code className="mx-1 rounded bg-[#F2E5D3] px-1">dist</code>
-                  ，并在环境变量添加
-                  <code className="mx-1 rounded bg-[#F2E5D3] px-1">SILICONFLOW_API_KEY</code>
-                  ，内置的
-                  <code className="mx-1 rounded bg-[#F2E5D3] px-1">functions/api/</code>
-                  会自动启用！
-                </li>
-                <li>
-                  <strong>手机全屏玩法</strong>：用 Safari / Chrome 打开后选择「添加到主屏幕」，即可像 App 一样全屏游玩。
-                </li>
-              </ul>
             </div>
           </div>
         )}

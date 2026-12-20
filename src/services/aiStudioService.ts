@@ -1,4 +1,5 @@
 import type { GameItem, GameSettings, LanguageMode } from '../data/items';
+import { buildApiUrl } from '../utils/apiUrl';
 import { convertAudioBlobToWavDataUri } from '../utils/audioWavEncoder';
 import { compressImageFile } from '../utils/imageCompressor';
 import {
@@ -66,7 +67,7 @@ async function readErrorMessage(res: Response): Promise<string> {
 
 export async function checkApiHealth(settings?: GameSettings): Promise<ApiHealthStatus> {
   try {
-    const res = await fetch('./api/health', {
+    const res = await fetch(buildApiUrl('/api/health'), {
       cache: 'no-store',
       headers: settings?.siliconFlowApiKey ? { 'X-SiliconFlow-Key': settings.siliconFlowApiKey } : undefined,
     });
@@ -85,7 +86,7 @@ export interface ConnectionTestResult {
 
 export async function testApiConnection(settings?: GameSettings): Promise<ConnectionTestResult> {
   try {
-    const res = await fetch('./api/test-connection', {
+    const res = await fetch(buildApiUrl('/api/test-connection'), {
       method: 'POST',
       headers: buildAuthHeaders(settings),
     });
@@ -105,7 +106,7 @@ export async function getOrSynthesizeClonedSpeech(
   const cached = await getClonedAudio(cacheKey);
   if (cached) return cached.blob;
 
-  const res = await fetch('./api/voice/speak', {
+  const res = await fetch(buildApiUrl('/api/voice/speak'), {
     method: 'POST',
     headers: buildAuthHeaders(settings),
     body: JSON.stringify({
@@ -131,7 +132,7 @@ export async function fetchGeneratedImageBlob(
   settings: GameSettings,
   enPrompt?: string,
 ): Promise<Blob> {
-  const res = await fetch('./api/generate-image', {
+  const res = await fetch(buildApiUrl('/api/generate-image'), {
     method: 'POST',
     headers: buildAuthHeaders(settings),
     body: JSON.stringify({
@@ -181,7 +182,7 @@ export async function generateThemePack(
 
   onProgress?.(`正在构思「${themeName}」题目与绘本提示词…`, step, totalSteps);
 
-  const itemsRes = await fetch('./api/generate-items', {
+  const itemsRes = await fetch(buildApiUrl('/api/generate-items'), {
     method: 'POST',
     headers: buildAuthHeaders(settings),
     body: JSON.stringify({
@@ -382,7 +383,7 @@ export function dataUriToBlob(dataUri: string): Blob {
 
 export async function syncThemeToCloud(theme: StoredCustomTheme): Promise<void> {
   try {
-    await fetch('./api/catalog/theme', {
+    await fetch(buildApiUrl('/api/catalog/theme'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(theme),
@@ -394,7 +395,7 @@ export async function syncThemeToCloud(theme: StoredCustomTheme): Promise<void> 
 
 export async function deleteThemeFromCloud(id: string): Promise<void> {
   try {
-    await fetch(`./api/catalog/theme?id=${encodeURIComponent(id)}`, {
+    await fetch(buildApiUrl(`/api/catalog/theme?id=${encodeURIComponent(id)}`), {
       method: 'DELETE',
     });
   } catch {
@@ -405,7 +406,7 @@ export async function deleteThemeFromCloud(id: string): Promise<void> {
 export async function syncItemToCloud(item: StoredCustomItem): Promise<void> {
   try {
     const imageDataUri = await blobToDataUri(item.imageBlob);
-    await fetch('./api/catalog/item', {
+    await fetch(buildApiUrl('/api/catalog/item'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -432,12 +433,180 @@ export async function syncItemToCloud(item: StoredCustomItem): Promise<void> {
 
 export async function deleteItemFromCloud(id: string): Promise<void> {
   try {
-    await fetch(`./api/catalog/item?id=${encodeURIComponent(id)}`, {
+    await fetch(buildApiUrl(`/api/catalog/item?id=${encodeURIComponent(id)}`), {
       method: 'DELETE',
     });
   } catch {
     // Best-effort sync
   }
+}
+
+// ---------- Cloud Settings Sync (non-private game settings only) ----------
+
+export interface CloudGameSettingsPayload {
+  language: GameSettings['language'];
+  cardCount: GameSettings['cardCount'];
+  eggInterval: number;
+  soundEnabled: boolean;
+  voiceEnabled: boolean;
+  hintAfterTwoMisses: boolean;
+  hiddenThemeIds: string[];
+  updatedAt?: number;
+}
+
+export async function pullCloudSettings(): Promise<CloudGameSettingsPayload | null> {
+  try {
+    const res = await fetch(buildApiUrl('/api/settings'), { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      enabled?: boolean;
+      settings?: CloudGameSettingsPayload | null;
+    };
+    if (!data.enabled || !data.settings) return null;
+    return data.settings;
+  } catch {
+    return null;
+  }
+}
+
+export async function pushCloudSettings(settings: GameSettings): Promise<void> {
+  try {
+    const payload: CloudGameSettingsPayload = {
+      language: settings.language,
+      cardCount: settings.cardCount,
+      eggInterval: settings.eggInterval,
+      soundEnabled: settings.soundEnabled,
+      voiceEnabled: settings.voiceEnabled,
+      hintAfterTwoMisses: settings.hintAfterTwoMisses,
+      hiddenThemeIds: settings.hiddenThemeIds ?? [],
+    };
+    await fetch(buildApiUrl('/api/settings'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Best-effort sync
+  }
+}
+
+// ---------- Batch Custom Theme Import & Card Editing ----------
+
+export interface BatchCardInput {
+  file: File;
+  zhName: string;
+  enName: string;
+  zhPrompt: string;
+  enPrompt: string;
+  zhPraise: string;
+  enPraise: string;
+}
+
+const CARD_PASTELS = [
+  { bgTint: '#FFF6E8', borderTint: '#F4C08A' },
+  { bgTint: '#FFECEE', borderTint: '#F49EA7' },
+  { bgTint: '#E9F5FF', borderTint: '#8FC8F5' },
+  { bgTint: '#ECF9F0', borderTint: '#95CFA8' },
+  { bgTint: '#F4ECFF', borderTint: '#C3A6EA' },
+  { bgTint: '#FFFBE2', borderTint: '#F0D066' },
+];
+
+export async function saveCustomThemeBatch(opts: {
+  targetThemeId: string;
+  newThemeZhTitle?: string;
+  newThemeEnTitle?: string;
+  rows: BatchCardInput[];
+  onProgress?: (done: number, total: number, label: string) => void;
+}): Promise<{ themeId: string; savedCount: number }> {
+  const validRows = opts.rows.filter((r) => r.zhName.trim());
+  if (validRows.length === 0) {
+    throw new Error('请至少填写一张卡片的正确答案（中文名）。');
+  }
+
+  let resolvedThemeId = opts.targetThemeId;
+  if (resolvedThemeId === 'new') {
+    const title = (opts.newThemeZhTitle || '').trim();
+    if (!title) throw new Error('请输入新主题的中文名称。');
+    resolvedThemeId = `custom-${Date.now().toString(36)}`;
+    const palette =
+      CUSTOM_THEME_PALETTES[Math.floor(Math.random() * CUSTOM_THEME_PALETTES.length)];
+    const newTheme: StoredCustomTheme = {
+      id: resolvedThemeId,
+      zhTitle: title,
+      enTitle: (opts.newThemeEnTitle || title).trim(),
+      cardBg: palette.cardBg,
+      cardBorder: palette.cardBorder,
+      accent: palette.accent,
+      createdAt: Date.now(),
+    };
+    await putCustomTheme(newTheme);
+    await syncThemeToCloud(newTheme);
+  }
+
+  let savedCount = 0;
+  for (let i = 0; i < validRows.length; i++) {
+    const row = validRows[i];
+    const zh = row.zhName.trim();
+    const en = (row.enName || zh).trim();
+    opts.onProgress?.(i, validRows.length, `正在保存并同步（${i + 1}/${validRows.length}）：${zh}`);
+
+    const imageBlob = await compressImageFile(row.file, 512, 0.85);
+    const palette = CARD_PASTELS[i % CARD_PASTELS.length];
+    const item: StoredCustomItem = {
+      id: `custom-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+      theme: resolvedThemeId,
+      zhName: zh,
+      enName: en,
+      zhPrompt: row.zhPrompt.trim() || `哪一个是${zh}呀？`,
+      enPrompt: row.enPrompt.trim() || `Where is the ${en.toLowerCase()}?`,
+      zhPraise: row.zhPraise.trim() || `太棒啦！这就是${zh}！`,
+      enPraise: row.enPraise.trim() || `Yay! That is the ${en.toLowerCase()}!`,
+      imagePrompt: zh,
+      imageBlob,
+      bgTint: palette.bgTint,
+      borderTint: palette.borderTint,
+      createdAt: Date.now() + i,
+    };
+    await putCustomItem(item);
+    await syncItemToCloud(item);
+    savedCount += 1;
+  }
+
+  opts.onProgress?.(validRows.length, validRows.length, `已完成！共保存 ${savedCount} 张卡片`);
+  return { themeId: resolvedThemeId, savedCount };
+}
+
+export async function updateCustomCard(opts: {
+  id: string;
+  zhName: string;
+  enName: string;
+  zhPrompt: string;
+  enPrompt: string;
+  zhPraise: string;
+  enPraise: string;
+  newImageFile?: File;
+}): Promise<void> {
+  const existing = await getCustomItemById(opts.id);
+  if (!existing) throw new Error('找不到该卡片');
+  const zh = opts.zhName.trim();
+  if (!zh) throw new Error('中文名不能为空');
+  const en = (opts.enName || zh).trim();
+  const imageBlob = opts.newImageFile
+    ? await compressImageFile(opts.newImageFile, 512, 0.85)
+    : existing.imageBlob;
+
+  const updated: StoredCustomItem = {
+    ...existing,
+    zhName: zh,
+    enName: en,
+    zhPrompt: opts.zhPrompt.trim() || `哪一个是${zh}呀？`,
+    enPrompt: opts.enPrompt.trim() || `Where is the ${en.toLowerCase()}?`,
+    zhPraise: opts.zhPraise.trim() || `太棒啦！这就是${zh}！`,
+    enPraise: opts.enPraise.trim() || `Yay! That is the ${en.toLowerCase()}!`,
+    imageBlob,
+  };
+  await putCustomItem(updated);
+  await syncItemToCloud(updated);
 }
 
 interface ExportedPack {
@@ -541,7 +710,7 @@ export async function cloneParentVoice(opts: {
     throw new Error('录音太短啦，建议录制 6～12 秒清晰人声。');
   }
 
-  const res = await fetch('./api/voice/clone', {
+  const res = await fetch(buildApiUrl('/api/voice/clone'), {
     method: 'POST',
     headers: buildAuthHeaders(settings),
     body: JSON.stringify({
@@ -563,7 +732,7 @@ export async function deleteParentClonedVoice(
   settings: GameSettings,
 ): Promise<void> {
   try {
-    await fetch('./api/voice/delete', {
+    await fetch(buildApiUrl('/api/voice/delete'), {
       method: 'POST',
       headers: buildAuthHeaders(settings),
       body: JSON.stringify({ uri }),

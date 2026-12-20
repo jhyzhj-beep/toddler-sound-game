@@ -838,10 +838,86 @@ export async function handleVoiceSpeak(
 
 const KV_THEMES_KEY = 'catalog:themes';
 const KV_ITEMS_KEY = 'catalog:items';
+const KV_SETTINGS_KEY = 'catalog:settings';
 const KV_DELETED_THEMES_KEY = 'catalog:deletedThemes';
 const KV_DELETED_ITEMS_KEY = 'catalog:deletedItems';
 const KV_IMG_PREFIX = 'img:';
 const MAX_TOMBSTONES = 200;
+
+export interface CloudSyncedSettings {
+  language: 'zh' | 'en' | 'bilingual';
+  cardCount: 2 | 3 | 4 | 'auto';
+  eggInterval: number;
+  soundEnabled: boolean;
+  voiceEnabled: boolean;
+  hintAfterTwoMisses: boolean;
+  hiddenThemeIds: string[];
+  updatedAt: number;
+}
+
+export function applyCorsHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set('Access-Control-Allow-Origin', '*');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type, X-SiliconFlow-Key');
+  headers.set('Access-Control-Max-Age', '86400');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export async function handleSettingsGet(env: SiliconFlowEnv): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ enabled: false, settings: null });
+  }
+  try {
+    const val = (await env.CATALOG_KV.get(KV_SETTINGS_KEY, { type: 'json' })) as CloudSyncedSettings | null;
+    return jsonResponse({ enabled: true, settings: val ?? null });
+  } catch {
+    return jsonResponse({ enabled: true, settings: null });
+  }
+}
+
+export async function handleSettingsPost(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ ok: false, enabled: false });
+  }
+  let body: Partial<CloudSyncedSettings>;
+  try {
+    body = (await request.json()) as Partial<CloudSyncedSettings>;
+  } catch {
+    return jsonResponse({ error: '请求格式不正确' }, 400);
+  }
+  const clean: CloudSyncedSettings = {
+    language:
+      body.language === 'zh' || body.language === 'en' || body.language === 'bilingual'
+        ? body.language
+        : 'zh',
+    cardCount:
+      body.cardCount === 2 || body.cardCount === 3 || body.cardCount === 4 || body.cardCount === 'auto'
+        ? body.cardCount
+        : 2,
+    eggInterval:
+      typeof body.eggInterval === 'number' && body.eggInterval >= 2 && body.eggInterval <= 12
+        ? Math.round(body.eggInterval)
+        : 3,
+    soundEnabled: typeof body.soundEnabled === 'boolean' ? body.soundEnabled : true,
+    voiceEnabled: typeof body.voiceEnabled === 'boolean' ? body.voiceEnabled : true,
+    hintAfterTwoMisses:
+      typeof body.hintAfterTwoMisses === 'boolean' ? body.hintAfterTwoMisses : true,
+    hiddenThemeIds: Array.isArray(body.hiddenThemeIds)
+      ? body.hiddenThemeIds.filter((id): id is string => typeof id === 'string')
+      : [],
+    updatedAt: Date.now(),
+  };
+  await env.CATALOG_KV.put(KV_SETTINGS_KEY, JSON.stringify(clean));
+  return jsonResponse({ ok: true, settings: clean });
+}
 
 async function addTombstones(kv: CloudflareKvBinding, key: string, ids: string[]): Promise<void> {
   if (ids.length === 0) return;
@@ -1083,44 +1159,42 @@ export async function routeSiliconFlowApi(
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '');
 
+  if (path.startsWith('/api/') && request.method === 'OPTIONS') {
+    return applyCorsHeaders(new Response(null, { status: 204 }));
+  }
+
+  let res: Response | null = null;
   if (path === '/api/health' && request.method === 'GET') {
-    return handleHealth(env);
+    res = handleHealth(env);
+  } else if (path === '/api/test-connection' && request.method === 'POST') {
+    res = await handleTestConnection(request, env);
+  } else if (path === '/api/generate-items' && request.method === 'POST') {
+    res = await handleGenerateItems(request, env);
+  } else if (path === '/api/generate-image' && request.method === 'POST') {
+    res = await handleGenerateImage(request, env);
+  } else if (path === '/api/voice/clone' && request.method === 'POST') {
+    res = await handleVoiceClone(request, env);
+  } else if (path === '/api/voice/delete' && request.method === 'POST') {
+    res = await handleVoiceDelete(request, env);
+  } else if (path === '/api/voice/speak' && request.method === 'POST') {
+    res = await handleVoiceSpeak(request, env);
+  } else if (path === '/api/catalog' && request.method === 'GET') {
+    res = await handleCatalogGet(env);
+  } else if (path === '/api/catalog/image' && request.method === 'GET') {
+    res = await handleCatalogImageGet(request, env);
+  } else if (path === '/api/catalog/theme' && request.method === 'POST') {
+    res = await handleCatalogThemePost(request, env);
+  } else if (path === '/api/catalog/theme' && request.method === 'DELETE') {
+    res = await handleCatalogThemeDelete(request, env);
+  } else if (path === '/api/catalog/item' && request.method === 'POST') {
+    res = await handleCatalogItemPost(request, env);
+  } else if (path === '/api/catalog/item' && request.method === 'DELETE') {
+    res = await handleCatalogItemDelete(request, env);
+  } else if (path === '/api/settings' && request.method === 'GET') {
+    res = await handleSettingsGet(env);
+  } else if (path === '/api/settings' && request.method === 'POST') {
+    res = await handleSettingsPost(request, env);
   }
-  if (path === '/api/test-connection' && request.method === 'POST') {
-    return handleTestConnection(request, env);
-  }
-  if (path === '/api/generate-items' && request.method === 'POST') {
-    return handleGenerateItems(request, env);
-  }
-  if (path === '/api/generate-image' && request.method === 'POST') {
-    return handleGenerateImage(request, env);
-  }
-  if (path === '/api/voice/clone' && request.method === 'POST') {
-    return handleVoiceClone(request, env);
-  }
-  if (path === '/api/voice/delete' && request.method === 'POST') {
-    return handleVoiceDelete(request, env);
-  }
-  if (path === '/api/voice/speak' && request.method === 'POST') {
-    return handleVoiceSpeak(request, env);
-  }
-  if (path === '/api/catalog' && request.method === 'GET') {
-    return handleCatalogGet(env);
-  }
-  if (path === '/api/catalog/image' && request.method === 'GET') {
-    return handleCatalogImageGet(request, env);
-  }
-  if (path === '/api/catalog/theme' && request.method === 'POST') {
-    return handleCatalogThemePost(request, env);
-  }
-  if (path === '/api/catalog/theme' && request.method === 'DELETE') {
-    return handleCatalogThemeDelete(request, env);
-  }
-  if (path === '/api/catalog/item' && request.method === 'POST') {
-    return handleCatalogItemPost(request, env);
-  }
-  if (path === '/api/catalog/item' && request.method === 'DELETE') {
-    return handleCatalogItemDelete(request, env);
-  }
-  return null;
+
+  return res ? applyCorsHeaders(res) : null;
 }

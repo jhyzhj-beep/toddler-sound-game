@@ -10,10 +10,12 @@ import {
   handleGenerateImage,
   handleGenerateItems,
   handleHealth,
+  handleSettingsPost,
   handleTestConnection,
   handleVoiceClone,
   handleVoiceSpeak,
   mapUpstreamError,
+  routeSiliconFlowApi,
   VOICE_MODEL,
   ZH_STYLE_SUFFIX,
 } from '../siliconflowHandlers';
@@ -166,6 +168,64 @@ describe('siliconflowHandlers', () => {
     };
     expect(readded.themes[0].id).toBe('custom-sea');
     expect(readded.deletedThemeIds).not.toContain('custom-sea');
+  });
+
+  it('supports CORS preflight and KV settings sync without leaking private fields', async () => {
+    const store = new Map<string, string>();
+    const kv = {
+      get: vi.fn(async (key: string, opts?: { type?: 'text' | 'json' | 'arrayBuffer' }) => {
+        const val = store.get(key);
+        if (val === undefined) return null;
+        return opts?.type === 'json' ? JSON.parse(val) : val;
+      }),
+      put: vi.fn(async (key: string, value: string | ArrayBuffer | ArrayBufferView) => {
+        store.set(key, String(value));
+      }),
+      delete: vi.fn(async (key: string) => {
+        store.delete(key);
+      }),
+    };
+    const env = { CATALOG_KV: kv };
+
+    // OPTIONS preflight
+    const optRes = await routeSiliconFlowApi(
+      new Request('http://localhost/api/settings', { method: 'OPTIONS' }),
+      env,
+    );
+    expect(optRes?.status).toBe(204);
+    expect(optRes?.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+    // Save settings (include private field to confirm it gets stripped)
+    const postRes = await handleSettingsPost(
+      new Request('http://localhost/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          language: 'bilingual',
+          cardCount: 3,
+          eggInterval: 5,
+          soundEnabled: true,
+          voiceEnabled: true,
+          hintAfterTwoMisses: false,
+          hiddenThemeIds: ['fruits'],
+          siliconFlowApiKey: 'pk-should-never-be-stored',
+        }),
+      }),
+      env,
+    );
+    expect(postRes.status).toBe(200);
+
+    const getRes = await routeSiliconFlowApi(
+      new Request('http://localhost/api/settings', { method: 'GET' }),
+      env,
+    );
+    expect(getRes?.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    const data = (await getRes?.json()) as { enabled: boolean; settings: Record<string, unknown> };
+    expect(data.enabled).toBe(true);
+    expect(data.settings.language).toBe('bilingual');
+    expect(data.settings.cardCount).toBe(3);
+    expect(data.settings.eggInterval).toBe(5);
+    expect(data.settings.hiddenThemeIds).toEqual(['fruits']);
+    expect(data.settings.siliconFlowApiKey).toBeUndefined();
   });
 
   it('handleGenerateItems serves 12 accurate curated preset items instantly with zero network calls', async () => {
