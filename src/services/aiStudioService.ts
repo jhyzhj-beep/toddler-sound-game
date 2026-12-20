@@ -4,18 +4,22 @@ import { compressImageFile } from '../utils/imageCompressor';
 import {
   buildClonedAudioKey,
   clearClonedAudioByVoice,
+  getAllCustomItems,
+  getAllCustomThemes,
   getClonedAudio,
   getCustomItemById,
   putClonedAudio,
   putCustomItem,
   putCustomTheme,
   type StoredCustomItem,
+  type StoredCustomTheme,
 } from './storageService';
 
 export interface ApiHealthStatus {
   ok: boolean;
   serverKeyConfigured: boolean;
   cfAiAvailable?: boolean;
+  cloudSyncAvailable?: boolean;
   baseUrl?: string;
 }
 
@@ -205,7 +209,7 @@ export async function generateThemePack(
     resolvedThemeId = `custom-${Date.now().toString(36)}`;
     const palette =
       CUSTOM_THEME_PALETTES[Math.floor(Math.random() * CUSTOM_THEME_PALETTES.length)];
-    await putCustomTheme({
+    const newThemeRecord: StoredCustomTheme = {
       id: resolvedThemeId,
       zhTitle: themeName.trim(),
       enTitle: itemsPayload.themeEnTitle || themeName.trim(),
@@ -213,7 +217,9 @@ export async function generateThemePack(
       cardBorder: palette.cardBorder,
       accent: palette.accent,
       createdAt: Date.now(),
-    });
+    };
+    await putCustomTheme(newThemeRecord);
+    void syncThemeToCloud(newThemeRecord);
   }
 
   let addedCount = 0;
@@ -252,6 +258,7 @@ export async function generateThemePack(
       createdAt: Date.now() + i,
     };
     await putCustomItem(record);
+    void syncItemToCloud(record);
     addedCount += 1;
     step += 1;
 
@@ -289,7 +296,9 @@ export async function regenerateCardImage(
     settings,
     existing.enImagePrompt,
   );
-  await putCustomItem({ ...existing, imageBlob: nextBlob });
+  const updated: StoredCustomItem = { ...existing, imageBlob: nextBlob };
+  await putCustomItem(updated);
+  void syncItemToCloud(updated);
 }
 
 export async function addManualCard(opts: {
@@ -310,7 +319,7 @@ export async function addManualCard(opts: {
     resolvedThemeId = `custom-${Date.now().toString(36)}`;
     const palette =
       CUSTOM_THEME_PALETTES[Math.floor(Math.random() * CUSTOM_THEME_PALETTES.length)];
-    await putCustomTheme({
+    const newTheme: StoredCustomTheme = {
       id: resolvedThemeId,
       zhTitle: tName,
       enTitle: tName,
@@ -318,12 +327,14 @@ export async function addManualCard(opts: {
       cardBorder: palette.cardBorder,
       accent: palette.accent,
       createdAt: Date.now(),
-    });
+    };
+    await putCustomTheme(newTheme);
+    void syncThemeToCloud(newTheme);
   }
 
   const imageBlob = await compressImageFile(opts.file, 512, 0.85);
   const itemId = `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  await putCustomItem({
+  const item: StoredCustomItem = {
     id: itemId,
     theme: resolvedThemeId,
     zhName: zh,
@@ -337,8 +348,168 @@ export async function addManualCard(opts: {
     bgTint: '#FFF6E8',
     borderTint: '#F4C08A',
     createdAt: Date.now(),
-  });
+  };
+  await putCustomItem(item);
+  void syncItemToCloud(item);
   return { themeId: resolvedThemeId, itemId };
+}
+
+// ---------- Cloud Sync & Portable Pack Export/Import ----------
+
+export function blobToDataUri(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('编码图片失败'));
+    };
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function dataUriToBlob(dataUri: string): Blob {
+  const [meta, b64] = dataUri.split(',');
+  const mimeMatch = meta?.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+  const binary = atob(b64 || dataUri);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+export async function syncThemeToCloud(theme: StoredCustomTheme): Promise<void> {
+  try {
+    await fetch('./api/catalog/theme', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(theme),
+    });
+  } catch {
+    // Best-effort sync
+  }
+}
+
+export async function deleteThemeFromCloud(id: string): Promise<void> {
+  try {
+    await fetch(`./api/catalog/theme?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Best-effort sync
+  }
+}
+
+export async function syncItemToCloud(item: StoredCustomItem): Promise<void> {
+  try {
+    const imageDataUri = await blobToDataUri(item.imageBlob);
+    await fetch('./api/catalog/item', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: item.id,
+        theme: item.theme,
+        zhName: item.zhName,
+        enName: item.enName,
+        zhPrompt: item.zhPrompt,
+        enPrompt: item.enPrompt,
+        zhPraise: item.zhPraise,
+        enPraise: item.enPraise,
+        imagePrompt: item.imagePrompt,
+        enImagePrompt: item.enImagePrompt,
+        bgTint: item.bgTint,
+        borderTint: item.borderTint,
+        createdAt: item.createdAt,
+        imageBase64: imageDataUri,
+      }),
+    });
+  } catch {
+    // Best-effort sync
+  }
+}
+
+export async function deleteItemFromCloud(id: string): Promise<void> {
+  try {
+    await fetch(`./api/catalog/item?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Best-effort sync
+  }
+}
+
+interface ExportedPack {
+  version: 1;
+  exportedAt: number;
+  themes: StoredCustomTheme[];
+  items: Array<Omit<StoredCustomItem, 'imageBlob'> & { imageDataUri: string }>;
+}
+
+export async function exportCatalogPack(): Promise<{
+  blob: Blob;
+  themeCount: number;
+  itemCount: number;
+}> {
+  const [themes, items] = await Promise.all([
+    getAllCustomThemes(),
+    getAllCustomItems(),
+  ]);
+  const serializedItems = await Promise.all(
+    items.map(async (item) => {
+      const { imageBlob, ...rest } = item;
+      return {
+        ...rest,
+        imageDataUri: await blobToDataUri(imageBlob),
+      };
+    }),
+  );
+  const payload: ExportedPack = {
+    version: 1,
+    exportedAt: Date.now(),
+    themes,
+    items: serializedItems,
+  };
+  return {
+    blob: new Blob([JSON.stringify(payload)], { type: 'application/json' }),
+    themeCount: themes.length,
+    itemCount: serializedItems.length,
+  };
+}
+
+export async function importCatalogPack(file: File): Promise<{
+  themesAdded: number;
+  itemsAdded: number;
+}> {
+  const raw = await file.text();
+  const parsed = JSON.parse(raw) as Partial<ExportedPack>;
+  if (!Array.isArray(parsed.themes) || !Array.isArray(parsed.items)) {
+    throw new Error('图库包文件格式不正确，请选择导出的 .json 文件。');
+  }
+
+  let themesAdded = 0;
+  for (const theme of parsed.themes) {
+    if (!theme?.id || !theme?.zhTitle) continue;
+    await putCustomTheme(theme);
+    void syncThemeToCloud(theme);
+    themesAdded += 1;
+  }
+
+  let itemsAdded = 0;
+  for (const item of parsed.items) {
+    if (!item?.id || !item?.zhName || !item?.imageDataUri) continue;
+    const { imageDataUri, ...rest } = item;
+    const record: StoredCustomItem = {
+      ...rest,
+      imageBlob: dataUriToBlob(imageDataUri),
+    };
+    await putCustomItem(record);
+    void syncItemToCloud(record);
+    itemsAdded += 1;
+  }
+
+  return { themesAdded, itemsAdded };
 }
 
 export async function cloneParentVoice(opts: {

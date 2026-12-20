@@ -7,6 +7,8 @@ import {
 import {
   getAllCustomItems,
   getAllCustomThemes,
+  putCustomItem,
+  putCustomTheme,
   type StoredCustomItem,
   type StoredCustomTheme,
 } from './storageService';
@@ -97,7 +99,55 @@ export function mergeCatalogData(
   return { themes, items: allItems };
 }
 
+interface CloudCatalogResponse {
+  enabled?: boolean;
+  themes?: StoredCustomTheme[];
+  items?: Array<Omit<StoredCustomItem, 'imageBlob'> & { imageUrl: string }>;
+}
+
+export async function pullCloudCatalogIntoLocal(): Promise<boolean> {
+  try {
+    const res = await fetch('./api/catalog', { cache: 'no-store' });
+    if (!res.ok) return false;
+    const data = (await res.json()) as CloudCatalogResponse;
+    if (!data.enabled) return false;
+
+    const [localThemes, localItems] = await Promise.all([
+      getAllCustomThemes(),
+      getAllCustomItems(),
+    ]);
+    const localThemeIds = new Set(localThemes.map((t) => t.id));
+    const localItemIds = new Set(localItems.map((i) => i.id));
+    let changed = false;
+
+    for (const theme of data.themes ?? []) {
+      if (!theme?.id || localThemeIds.has(theme.id)) continue;
+      await putCustomTheme(theme);
+      changed = true;
+    }
+
+    for (const item of data.items ?? []) {
+      if (!item?.id || !item?.imageUrl || localItemIds.has(item.id)) continue;
+      try {
+        const imgRes = await fetch(item.imageUrl);
+        if (!imgRes.ok) continue;
+        const imageBlob = await imgRes.blob();
+        const { imageUrl: _url, ...rest } = item;
+        await putCustomItem({ ...rest, imageBlob });
+        changed = true;
+      } catch {
+        // Skip failed image gracefully
+      }
+    }
+
+    return changed;
+  } catch {
+    return false;
+  }
+}
+
 export async function loadCatalog(): Promise<LoadedCatalog> {
+  await pullCloudCatalogIntoLocal();
   const [customThemes, customItems] = await Promise.all([
     getAllCustomThemes(),
     getAllCustomItems(),

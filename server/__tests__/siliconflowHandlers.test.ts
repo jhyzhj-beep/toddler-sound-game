@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_NEGATIVE_PROMPT,
+  handleCatalogGet,
+  handleCatalogImageGet,
+  handleCatalogItemDelete,
+  handleCatalogItemPost,
+  handleCatalogThemeDelete,
+  handleCatalogThemePost,
   handleGenerateImage,
   handleGenerateItems,
   handleHealth,
@@ -24,8 +30,112 @@ describe('siliconflowHandlers', () => {
     const resSet = await handleHealth({
       SILICONFLOW_API_KEY: 'sk-test',
       AI: { run: vi.fn() },
+      CATALOG_KV: { get: vi.fn(), put: vi.fn(), delete: vi.fn() },
     }).json();
-    expect(resSet).toMatchObject({ ok: true, serverKeyConfigured: true, cfAiAvailable: true });
+    expect(resSet).toMatchObject({
+      ok: true,
+      serverKeyConfigured: true,
+      cfAiAvailable: true,
+      cloudSyncAvailable: true,
+    });
+  });
+
+  it('catalog KV sync supports round-trip theme/item/image create, read, and delete', async () => {
+    const store = new Map<string, string>();
+    const kv = {
+      get: vi.fn(async (key: string, opts?: { type?: 'text' | 'json' | 'arrayBuffer' }) => {
+        const val = store.get(key);
+        if (val === undefined) return null;
+        return opts?.type === 'json' ? JSON.parse(val) : val;
+      }),
+      put: vi.fn(async (key: string, value: string | ArrayBuffer | ArrayBufferView) => {
+        store.set(key, String(value));
+      }),
+      delete: vi.fn(async (key: string) => {
+        store.delete(key);
+      }),
+    };
+    const env = { CATALOG_KV: kv };
+
+    // Disabled when unbound
+    const disabled = (await (await handleCatalogGet({})).json()) as { enabled: boolean };
+    expect(disabled.enabled).toBe(false);
+
+    // Add theme
+    const tRes = await handleCatalogThemePost(
+      new Request('http://localhost/api/catalog/theme', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'custom-sea',
+          zhTitle: '海洋动物',
+          enTitle: 'Ocean Animals',
+          cardBg: 'bg-[#E6FAF5]',
+          cardBorder: 'border-[#7CD4BE]',
+          accent: 'text-[#0D9488]',
+          createdAt: 1,
+        }),
+      }),
+      env,
+    );
+    expect(tRes.status).toBe(200);
+
+    // Add item with base64 jpeg
+    const imgBytes = new Uint8Array([255, 216, 255, 224]);
+    const b64 = btoa(String.fromCharCode(...imgBytes));
+    const iRes = await handleCatalogItemPost(
+      new Request('http://localhost/api/catalog/item', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: 'ai-whale',
+          theme: 'custom-sea',
+          zhName: '鲸鱼',
+          enName: 'Whale',
+          zhPrompt: '哪一个是鲸鱼呀？',
+          enPrompt: 'Where is the whale?',
+          zhPraise: '太棒啦！',
+          enPraise: 'Yay!',
+          imagePrompt: '鲸鱼',
+          bgTint: '#fff',
+          borderTint: '#ccc',
+          createdAt: 2,
+          imageBase64: `data:image/jpeg;base64,${b64}`,
+        }),
+      }),
+      env,
+    );
+    expect(iRes.status).toBe(200);
+
+    // Read catalog
+    const cat = (await (await handleCatalogGet(env)).json()) as {
+      enabled: boolean;
+      themes: Array<{ id: string }>;
+      items: Array<{ id: string; imageUrl: string }>;
+    };
+    expect(cat.enabled).toBe(true);
+    expect(cat.themes[0].id).toBe('custom-sea');
+    expect(cat.items[0].imageUrl).toBe('./api/catalog/image?id=ai-whale');
+
+    // Fetch image
+    const imgRes = await handleCatalogImageGet(
+      new Request('http://localhost/api/catalog/image?id=ai-whale'),
+      env,
+    );
+    expect(imgRes.status).toBe(200);
+    expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(imgBytes);
+
+    // Delete item and theme
+    await handleCatalogItemDelete(
+      new Request('http://localhost/api/catalog/item?id=ai-whale', { method: 'DELETE' }),
+      env,
+    );
+    expect(store.has('img:ai-whale')).toBe(false);
+    await handleCatalogThemeDelete(
+      new Request('http://localhost/api/catalog/theme?id=custom-sea', { method: 'DELETE' }),
+      env,
+    );
+    const after = (await (await handleCatalogGet(env)).json()) as { themes: unknown[]; items: unknown[] };
+    expect(after.themes).toHaveLength(0);
+    expect(after.items).toHaveLength(0);
   });
 
   it('handleGenerateItems serves 12 accurate curated preset items instantly with zero network calls', async () => {
@@ -110,6 +220,25 @@ describe('siliconflowHandlers', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const data = (await res.json()) as { error: string };
     expect(data.error).not.toContain('硅基流动');
+  });
+
+  it('handleGenerateImage returns clear 45s rate-limit error when Pollinations returns 402', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: { code: 'FREE_LIMIT' } }), { status: 402 }),
+      ),
+    );
+    const req = new Request('http://localhost/api/generate-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enPrompt: 'a cute whale', aiProvider: 'free' }),
+    });
+    const res = await handleGenerateImage(req, {});
+    expect(res.status).toBe(429);
+    const data = (await res.json()) as { error: string };
+    expect(data.error).toContain('45 秒');
+    expect(data.error).toContain('Cloudflare');
   });
 
   it('handleGenerateImage in free mode never falls back to SiliconFlow', async () => {

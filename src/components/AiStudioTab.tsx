@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Download,
   ImagePlus,
   KeyRound,
   RefreshCw,
   Sparkles,
   Trash2,
+  Upload,
   Volume2,
   Wand2,
 } from 'lucide-react';
@@ -20,7 +22,11 @@ import {
 import {
   addManualCard,
   checkApiHealth,
+  deleteItemFromCloud,
+  deleteThemeFromCloud,
+  exportCatalogPack,
   generateThemePack,
+  importCatalogPack,
   regenerateCardImage,
   testApiConnection,
   type ApiHealthStatus,
@@ -88,6 +94,8 @@ export function AiStudioTab({
   const [manualFile, setManualFile] = useState<File | null>(null);
   const [manualSaving, setManualSaving] = useState(false);
   const manualFileRef = useRef<HTMLInputElement | null>(null);
+  const importPackRef = useRef<HTMLInputElement | null>(null);
+  const [packBusy, setPackBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -174,6 +182,7 @@ export function AiStudioTab({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '生成失败，请稍后重试。');
     } finally {
+      await onCatalogChanged();
       setGenerating(false);
     }
   };
@@ -196,6 +205,7 @@ export function AiStudioTab({
     setBusyCardId(item.id);
     try {
       await deleteCustomItem(item.id);
+      void deleteItemFromCloud(item.id);
       await onCatalogChanged();
       onFlashStatus(`已删除「${item.zhName}」`);
     } finally {
@@ -206,11 +216,54 @@ export function AiStudioTab({
   const handleDeleteTheme = async (ct: StoredCustomTheme) => {
     await deleteCustomItemsByTheme(ct.id);
     await deleteCustomTheme(ct.id);
+    void deleteThemeFromCloud(ct.id);
     if (targetThemeId === ct.id) {
       setTargetThemeId('new');
     }
     await onCatalogChanged();
     onFlashStatus(`已删除主题「${ct.zhTitle}」`);
+  };
+
+  const handleExportPack = async () => {
+    setPackBusy(true);
+    setErrorMsg('');
+    try {
+      const { blob, themeCount, itemCount } = await exportCatalogPack();
+      if (itemCount === 0) {
+        setErrorMsg('目前还没有可导出的自定义卡片，请先生成或添加卡片。');
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `toddler-theme-pack-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onFlashStatus(`已导出 ${themeCount} 个主题、${itemCount} 张卡片`);
+    } catch {
+      setErrorMsg('导出图库包失败，请重试。');
+    } finally {
+      setPackBusy(false);
+    }
+  };
+
+  const handleImportPack = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPackBusy(true);
+    setErrorMsg('');
+    try {
+      const { themesAdded, itemsAdded } = await importCatalogPack(file);
+      await onCatalogChanged();
+      onFlashStatus(`导入成功：${themesAdded} 个主题、${itemsAdded} 张卡片`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '导入失败，请检查文件。');
+    } finally {
+      setPackBusy(false);
+    }
   };
 
   const handleSaveManualCard = async () => {
@@ -645,6 +698,56 @@ export function AiStudioTab({
             </button>
           </div>
         )}
+      </div>
+
+      {/* Cross-device sync (Cloudflare KV + Portable Export/Import) */}
+      <div className="rounded-3xl border-2 border-[#EDE0CE] bg-white p-3.5 shadow-sm">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-black text-[#5C4332]">
+            跨设备同步（电脑 ↔ 手机）
+          </div>
+          <span
+            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+              health?.cloudSyncAvailable
+                ? 'bg-[#DCFCE7] text-[#15803D]'
+                : 'bg-[#FEF3C7] text-[#B45309]'
+            }`}
+          >
+            {health?.cloudSyncAvailable ? '云端自动同步已开启' : '仅存本机'}
+          </span>
+        </div>
+        <p className="mt-1 text-[10px] leading-relaxed text-[#9C826E]">
+          {health?.cloudSyncAvailable
+            ? '在任意设备生成的主题和卡片会自动同步到其他扫码打开的手机。'
+            : '当前生成的主题仅保存在本机浏览器，换手机扫码不会自动出现；可导出图库包发到微信在手机上导入。'}
+        </p>
+        <input
+          ref={importPackRef}
+          type="file"
+          accept="application/json,.json"
+          onChange={(e) => void handleImportPack(e)}
+          className="hidden"
+        />
+        <div className="mt-2.5 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={packBusy}
+            onClick={() => void handleExportPack()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E5D3BD] bg-[#FFF8EE] py-2 text-[11px] font-black text-[#D97706] active:scale-[0.98] disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>导出图库包</span>
+          </button>
+          <button
+            type="button"
+            disabled={packBusy}
+            onClick={() => importPackRef.current?.click()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] py-2 text-[11px] font-black text-[#059669] active:scale-[0.98] disabled:opacity-50"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>导入图库包</span>
+          </button>
+        </div>
       </div>
 
       {/* Manage Custom Themes */}

@@ -4,10 +4,17 @@ export interface CloudflareAiBinding {
   run: (model: string, inputs: Record<string, unknown>) => Promise<unknown>;
 }
 
+export interface CloudflareKvBinding {
+  get: (key: string, options?: { type?: 'text' | 'json' | 'arrayBuffer' }) => Promise<unknown>;
+  put: (key: string, value: string | ArrayBuffer | ArrayBufferView) => Promise<void>;
+  delete: (key: string) => Promise<void>;
+}
+
 export interface SiliconFlowEnv {
   SILICONFLOW_API_KEY?: string;
   SILICONFLOW_BASE_URL?: string;
   AI?: CloudflareAiBinding;
+  CATALOG_KV?: CloudflareKvBinding;
 }
 
 export const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1';
@@ -115,6 +122,7 @@ export function handleHealth(env: SiliconFlowEnv): Response {
     ok: true,
     serverKeyConfigured: Boolean(env.SILICONFLOW_API_KEY?.trim()),
     cfAiAvailable: Boolean(env.AI),
+    cloudSyncAvailable: Boolean(env.CATALOG_KV),
     baseUrl: getBaseUrl(env),
   });
 }
@@ -629,6 +637,7 @@ export async function handleGenerateImage(
   }
 
   // 2. Pollinations.ai free keyless FLUX fallback (works in local npm run dev too!)
+  let sawRateLimit = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const seed = Math.floor(Math.random() * 1_000_000);
@@ -649,6 +658,14 @@ export async function handleGenerateImage(
             },
           });
         }
+      } else if (pollRes.status === 402 || pollRes.status === 429) {
+        sawRateLimit = true;
+        break;
+      } else {
+        const errBody = await pollRes.text().catch(() => '');
+        if (errBody.includes('FREE_LIMIT') || errBody.includes('limit')) {
+          sawRateLimit = true;
+        }
       }
     } catch {
       // Retry once briefly
@@ -658,9 +675,11 @@ export async function handleGenerateImage(
   // IMPORTANT: Never fall back to SiliconFlow in free mode to avoid 0-balance errors!
   return jsonResponse(
     {
-      error: '免费生图通道暂时繁忙或今日额度已达上限，请稍后再试，或使用下方「相册手动添加卡片」。',
+      error: sawRateLimit
+        ? '本地模式没有 Cloudflare FLUX 免费引擎，公共生图通道限速（约每 45 秒 1 张）。请直接打开你的 Cloudflare 线上网址生成（每天免费约 50 张且不限速），或稍等 45 秒后再试。'
+        : '免费生图通道暂时繁忙或今日额度已达上限，请稍后再试，或使用下方「相册手动添加卡片」。',
     },
-    502,
+    sawRateLimit ? 429 : 502,
   );
 }
 
@@ -815,6 +834,213 @@ export async function handleVoiceSpeak(
   });
 }
 
+// ---------- Cloud Catalog Sync (Cloudflare KV, optional) ----------
+
+const KV_THEMES_KEY = 'catalog:themes';
+const KV_ITEMS_KEY = 'catalog:items';
+const KV_IMG_PREFIX = 'img:';
+
+interface CloudThemeMeta {
+  id: string;
+  zhTitle: string;
+  enTitle: string;
+  cardBg: string;
+  cardBorder: string;
+  accent: string;
+  createdAt: number;
+}
+
+interface CloudItemMeta {
+  id: string;
+  theme: string;
+  zhName: string;
+  enName: string;
+  zhPrompt: string;
+  enPrompt: string;
+  zhPraise: string;
+  enPraise: string;
+  imagePrompt: string;
+  enImagePrompt?: string;
+  bgTint: string;
+  borderTint: string;
+  createdAt: number;
+}
+
+async function readKvArray<T>(kv: CloudflareKvBinding, key: string): Promise<T[]> {
+  try {
+    const val = await kv.get(key, { type: 'json' });
+    return Array.isArray(val) ? (val as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function handleCatalogGet(env: SiliconFlowEnv): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ enabled: false, themes: [], items: [] });
+  }
+  const [themes, items] = await Promise.all([
+    readKvArray<CloudThemeMeta>(env.CATALOG_KV, KV_THEMES_KEY),
+    readKvArray<CloudItemMeta>(env.CATALOG_KV, KV_ITEMS_KEY),
+  ]);
+  return jsonResponse({
+    enabled: true,
+    themes,
+    items: items.map((item) => ({
+      ...item,
+      imageUrl: `./api/catalog/image?id=${encodeURIComponent(item.id)}`,
+    })),
+  });
+}
+
+export async function handleCatalogImageGet(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ error: '未开启云端同步存储' }, 404);
+  }
+  const id = new URL(request.url).searchParams.get('id')?.trim();
+  if (!id) return jsonResponse({ error: '缺少 id' }, 400);
+
+  const raw = await env.CATALOG_KV.get(`${KV_IMG_PREFIX}${id}`, { type: 'text' });
+  if (typeof raw !== 'string' || !raw) {
+    return jsonResponse({ error: '图片不存在' }, 404);
+  }
+  const bytes = decodeBase64ToUint8Array(raw);
+  return new Response(bytes as unknown as BodyInit, {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    },
+  });
+}
+
+export async function handleCatalogThemePost(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ ok: false, enabled: false });
+  }
+  let body: CloudThemeMeta;
+  try {
+    body = (await request.json()) as CloudThemeMeta;
+  } catch {
+    return jsonResponse({ error: '请求格式不正确' }, 400);
+  }
+  if (!body.id || !body.zhTitle) {
+    return jsonResponse({ error: '缺少主题信息' }, 400);
+  }
+  const themes = await readKvArray<CloudThemeMeta>(env.CATALOG_KV, KV_THEMES_KEY);
+  const idx = themes.findIndex((t) => t.id === body.id);
+  const record: CloudThemeMeta = {
+    id: body.id,
+    zhTitle: body.zhTitle,
+    enTitle: body.enTitle || body.zhTitle,
+    cardBg: body.cardBg,
+    cardBorder: body.cardBorder,
+    accent: body.accent,
+    createdAt: body.createdAt || Date.now(),
+  };
+  if (idx >= 0) themes[idx] = record;
+  else themes.push(record);
+  await env.CATALOG_KV.put(KV_THEMES_KEY, JSON.stringify(themes));
+  return jsonResponse({ ok: true });
+}
+
+export async function handleCatalogThemeDelete(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ ok: false, enabled: false });
+  }
+  const id = new URL(request.url).searchParams.get('id')?.trim();
+  if (!id) return jsonResponse({ error: '缺少 id' }, 400);
+
+  const [themes, items] = await Promise.all([
+    readKvArray<CloudThemeMeta>(env.CATALOG_KV, KV_THEMES_KEY),
+    readKvArray<CloudItemMeta>(env.CATALOG_KV, KV_ITEMS_KEY),
+  ]);
+  const nextThemes = themes.filter((t) => t.id !== id);
+  const removedItems = items.filter((i) => i.theme === id);
+  const nextItems = items.filter((i) => i.theme !== id);
+
+  await Promise.all([
+    env.CATALOG_KV.put(KV_THEMES_KEY, JSON.stringify(nextThemes)),
+    env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(nextItems)),
+    ...removedItems.map((i) => env.CATALOG_KV!.delete(`${KV_IMG_PREFIX}${i.id}`)),
+  ]);
+  return jsonResponse({ ok: true });
+}
+
+export async function handleCatalogItemPost(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ ok: false, enabled: false });
+  }
+  let body: CloudItemMeta & { imageBase64?: string };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ error: '请求格式不正确' }, 400);
+  }
+  if (!body.id || !body.zhName || !body.theme) {
+    return jsonResponse({ error: '缺少卡片信息' }, 400);
+  }
+
+  const items = await readKvArray<CloudItemMeta>(env.CATALOG_KV, KV_ITEMS_KEY);
+  const meta: CloudItemMeta = {
+    id: body.id,
+    theme: body.theme,
+    zhName: body.zhName,
+    enName: body.enName || body.zhName,
+    zhPrompt: body.zhPrompt,
+    enPrompt: body.enPrompt,
+    zhPraise: body.zhPraise,
+    enPraise: body.enPraise,
+    imagePrompt: body.imagePrompt,
+    enImagePrompt: body.enImagePrompt,
+    bgTint: body.bgTint,
+    borderTint: body.borderTint,
+    createdAt: body.createdAt || Date.now(),
+  };
+  const idx = items.findIndex((i) => i.id === body.id);
+  if (idx >= 0) items[idx] = meta;
+  else items.push(meta);
+
+  const ops: Promise<void>[] = [env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(items))];
+  if (body.imageBase64) {
+    const cleanB64 = body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    ops.push(env.CATALOG_KV.put(`${KV_IMG_PREFIX}${body.id}`, cleanB64));
+  }
+  await Promise.all(ops);
+  return jsonResponse({ ok: true });
+}
+
+export async function handleCatalogItemDelete(
+  request: Request,
+  env: SiliconFlowEnv,
+): Promise<Response> {
+  if (!env.CATALOG_KV) {
+    return jsonResponse({ ok: false, enabled: false });
+  }
+  const id = new URL(request.url).searchParams.get('id')?.trim();
+  if (!id) return jsonResponse({ error: '缺少 id' }, 400);
+
+  const items = await readKvArray<CloudItemMeta>(env.CATALOG_KV, KV_ITEMS_KEY);
+  const nextItems = items.filter((i) => i.id !== id);
+  await Promise.all([
+    env.CATALOG_KV.put(KV_ITEMS_KEY, JSON.stringify(nextItems)),
+    env.CATALOG_KV.delete(`${KV_IMG_PREFIX}${id}`),
+  ]);
+  return jsonResponse({ ok: true });
+}
+
 export async function routeSiliconFlowApi(
   request: Request,
   env: SiliconFlowEnv,
@@ -842,6 +1068,24 @@ export async function routeSiliconFlowApi(
   }
   if (path === '/api/voice/speak' && request.method === 'POST') {
     return handleVoiceSpeak(request, env);
+  }
+  if (path === '/api/catalog' && request.method === 'GET') {
+    return handleCatalogGet(env);
+  }
+  if (path === '/api/catalog/image' && request.method === 'GET') {
+    return handleCatalogImageGet(request, env);
+  }
+  if (path === '/api/catalog/theme' && request.method === 'POST') {
+    return handleCatalogThemePost(request, env);
+  }
+  if (path === '/api/catalog/theme' && request.method === 'DELETE') {
+    return handleCatalogThemeDelete(request, env);
+  }
+  if (path === '/api/catalog/item' && request.method === 'POST') {
+    return handleCatalogItemPost(request, env);
+  }
+  if (path === '/api/catalog/item' && request.method === 'DELETE') {
+    return handleCatalogItemDelete(request, env);
   }
   return null;
 }
